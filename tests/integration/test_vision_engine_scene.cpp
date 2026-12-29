@@ -1872,6 +1872,26 @@ struct VisionEngineSceneTest {
                "a reused mesh must recompute bounds after a transform edit");
         Corona::find_transform(transform)->position.x = 0.f;
         expect(system.rebuild_vision_scene(runtime).complete(), "restore material fixture");
+        {
+            auto* geometry = Corona::find_geometry(Corona::find_optics(optics)->geometry_handle);
+            expect(geometry && geometry->model_resource_handle != 0,
+                   "material fixture must keep a source-backed geometry");
+            const auto state = geometry->gpu_build_state;
+            const auto revision = geometry->model_node_revision;
+            geometry->gpu_build_state = GeometryDevice::GpuBuildState::PendingBuild;
+            const auto staged = system.compute_vision_scene_signature(nullptr, &runtime);
+            geometry->gpu_build_state = GeometryDevice::GpuBuildState::Ready;
+            geometry->mesh_handles.resize(1);
+            geometry->mesh_handles.front().materialColor = {0.25f, 0.5f, 0.75f, 1.f};
+            geometry->mesh_instances.resize(1);
+            ++geometry->model_node_revision;
+            expect(system.compute_vision_scene_signature(nullptr, &runtime) == staged,
+                   "staging GPU mesh handles must not invalidate a source-backed Vision scene");
+            geometry->mesh_handles.clear();
+            geometry->mesh_instances.clear();
+            geometry->model_node_revision = revision;
+            geometry->gpu_build_state = state;
+        }
         if (!resource->device().software_trace()) {
             auto* visible = Corona::find_visibility(optics);
             const auto original = system.compute_vision_scene_signature(nullptr, &runtime);

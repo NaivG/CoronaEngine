@@ -7,8 +7,9 @@
 namespace Corona::Systems::Vision {
 
 // Coalesce bursts of edits without requiring moving/animated geometry to stop.
-// The first dirty timestamp survives subsequent revisions; at most 250 ms of
-// debounce is added before attempting the next complete geometry snapshot.
+// A quiet revision rebuilds after three stable frames; a continuous burst is
+// delayed until the ceiling expires so a full-scene rebuild never interrupts
+// a blocking edit sequence.
 struct VisionGeometrySyncDebounce {
     using Clock = std::chrono::steady_clock;
     std::optional<Clock::time_point> first_dirty;

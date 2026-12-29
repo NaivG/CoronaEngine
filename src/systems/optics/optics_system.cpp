@@ -1858,14 +1858,25 @@ std::size_t OpticsSystem::compute_vision_scene_signature(const SceneDevice* lock
                 if (!geom) continue;
                 mix(static_cast<std::size_t>(optics->geometry_handle));
                 mix(static_cast<std::size_t>(geom->model_resource_handle));
+                std::uint64_t model_id = 0;
                 if (auto model = Corona::find_model_resource(geom->model_resource_handle)) {
-                    mix(static_cast<std::size_t>(model->model_id));
+                    model_id = model->model_id;
+                    mix(static_cast<std::size_t>(model_id));
                     // Refresh residency when Vision visits the model, once per scene traversal.
-                    if (model->model_id) Resource::ResourceManager::get_instance().touch(model->model_id);
+                    if (model_id) Resource::ResourceManager::get_instance().touch(model_id);
                 }
-                mix(static_cast<std::size_t>(geom->gpu_build_state));
-                mix(geom->mesh_handles.size());
-                mix(geom->model_node_revision);
+                // A source-backed model is staged by Vision from its CPU resource.
+                // GPU mesh handles, instance tables and build state are derived from
+                // that source and are published asynchronously by GeometrySystem.
+                // Hashing those transient fields made every staged publish cause a whole scene rebuilt.
+                const bool source_backed = model_id != 0;
+                if (!source_backed) {
+                    mix(static_cast<std::size_t>(geom->gpu_build_state));
+                    mix(geom->mesh_handles.size());
+                }
+                // Node edits are represented by the override snapshot. The revision
+                // counter also advances when a staged GPU build publishes, without
+                // changing the logical scene, so it must not invalidate Vision.
                 mix(geom->model_node_overrides.size());
                 for (const auto& override : geom->model_node_overrides) {
                     mix(override.node_index);
@@ -1876,32 +1887,31 @@ std::size_t OpticsSystem::compute_vision_scene_signature(const SceneDevice* lock
                         if (*property) for (float value : **property) mix_float(value);
                     }
                 }
-                for (const auto& instance : geom->mesh_instances) {
-                    mix(instance.mesh_index);
-                    mix(instance.visible);
-                    for (int column = 0; column < 4; ++column)
-                        for (int row = 0; row < 4; ++row) mix_float(instance.transform[column][row]);
-                }
+                if (!source_backed) {
+                    for (const auto& instance : geom->mesh_instances) {
+                        mix(instance.mesh_index);
+                        mix(instance.visible);
+                        for (int column = 0; column < 4; ++column)
+                            for (int row = 0; row < 4; ++row) mix_float(instance.transform[column][row]);
+                    }
 
-                // Per-mesh material color (texture-color replacement detection).
-                for (const auto& mesh_dev : geom->mesh_handles) {
-                    mix_float(mesh_dev.materialColor[0]);
-                    mix_float(mesh_dev.materialColor[1]);
-                    mix_float(mesh_dev.materialColor[2]);
-                    mix_float(mesh_dev.materialColor[3]);
+                    // Native geometry (no CPU source) is driven entirely by staged
+                    // GPU data, so material color and buffer readiness belong to the
+                    // signature. Source-backed geometry reads the resource instead.
+                    for (const auto& mesh_dev : geom->mesh_handles) {
+                        mix_float(mesh_dev.materialColor[0]);
+                        mix_float(mesh_dev.materialColor[1]);
+                        mix_float(mesh_dev.materialColor[2]);
+                        mix_float(mesh_dev.materialColor[3]);
 
-                    // Mesh data readiness: for procedurally-generated geometry the
-                    // vertex/index buffers are uploaded asynchronously, so the
-                    // element count flips 0 -> N once the GPU upload completes.
-                    // Folding it into the signature makes that transition trigger
-                    // one more rebuild even though no logical field changed.
-                    const auto& vbuf = mesh_dev.vertexBuffer
-                                           ? mesh_dev.vertexBuffer
-                                           : mesh_dev.vertexStorageBuffer;
-                    // A mesh slot may be visible one tick before its first
-                    // buffer is published. Empty handles have no metadata.
-                    mix(mesh_dev.deferred_draw ? mesh_dev.vertex_count :
-                        vbuf ? static_cast<std::size_t>(vbuf.getElementCount()) : 0u);
+                        const auto& vbuf = mesh_dev.vertexBuffer
+                                               ? mesh_dev.vertexBuffer
+                                               : mesh_dev.vertexStorageBuffer;
+                        // A mesh slot may be visible one tick before its first
+                        // buffer is published. Empty handles have no metadata.
+                        mix(mesh_dev.deferred_draw ? mesh_dev.vertex_count :
+                            vbuf ? static_cast<std::size_t>(vbuf.getElementCount()) : 0u);
+                    }
                 }
 
                 // The per-frame instance upload handles matrix changes. A different
