@@ -6,7 +6,7 @@
 /// 设计要点（见 docs/dag-command-vs-event.md 第 2.1 节）：
 /// - 连续量用 LatestWins：按 key 合并，只保留最新一条（相机拖拽、滑条）。
 /// - 离散量用 Fifo：按序全量投递，队列满时拒绝并计数（创建、销毁、显隐）。
-/// - 出队顺序由单调 sequence 决定，与生产者线程的调度顺序无关 —— 因此可复现。
+/// - Fifo 按持锁入队顺序出队，LatestWins 按每个 key 最后一次更新的 sequence 出队。
 /// - peek() 给"读己之写"提供待提交视图，替代过去散落在各处的 requested_* 镜像 map。
 ///
 /// 线程模型：内部一把 std::mutex。push()/peek()/size() 可在任意线程调用，
@@ -26,9 +26,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -65,6 +65,7 @@ class CommandBuffer {
         std::uint64_t drained{0};    ///< 成功出队的命令数
         std::uint64_t coalesced{0};  ///< 被更新的同 key 命令覆盖掉的旧命令数
         std::uint64_t dropped{0};    ///< 因容量上限被丢弃 / 拒绝的命令数
+        std::uint64_t applied{0};    ///< FIFO commands retired by an acknowledging owner
     };
 
     explicit CommandBuffer(std::size_t capacity = kDefaultCapacity)
@@ -81,12 +82,10 @@ class CommandBuffer {
      *         （必要时挤掉最旧的 key，计入 Stats::dropped）
      */
     bool push(Command command) {
-        const std::uintptr_t key = KeyOf::get(command);
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        Entry entry{next_sequence_++, std::move(command)};
-
         if constexpr (Policy == CoalescePolicy::LatestWins) {
+            const std::uintptr_t key = KeyOf::get(command);
+            std::lock_guard lock(mutex_);
+            Entry entry{next_sequence_++, std::move(command)};
             auto it = latest_.find(key);
             if (it != latest_.end()) {
                 // Partial property commands can preserve unrelated fields while
@@ -111,14 +110,24 @@ class CommandBuffer {
             ++stats_.pushed;
             return true;
         } else {
-            if (fifo_.size() >= capacity_) {
-                ++stats_.dropped;
-                return false;
-            }
-            fifo_.push_back(std::move(entry));
-            ++stats_.pushed;
-            return true;
+            return push_batch(std::span<Command>(&command, 1));
         }
+    }
+
+    // One lock per FIFO batch. A capacity rejection leaves every input intact.
+    [[nodiscard]] bool push_batch(std::span<Command> commands)
+        requires(Policy == CoalescePolicy::Fifo)
+    {
+        std::lock_guard lock(mutex_);
+        if (commands.size() > capacity_ - fifo_.size()) {
+            stats_.dropped += commands.size();
+            return false;
+        }
+        for (auto& command : commands) {
+            fifo_.push_back(std::move(command));
+            ++stats_.pushed;
+        }
+        return true;
     }
 
     // ---------------------------------------------------------------- 消费者
@@ -151,8 +160,8 @@ class CommandBuffer {
             }
         } else {
             out.reserve(fifo_.size());
-            for (auto& entry : fifo_) {
-                out.push_back(std::move(entry.command));
+            for (auto& command : fifo_) {
+                out.push_back(std::move(command));
             }
             fifo_.clear();
         }
@@ -178,9 +187,9 @@ class CommandBuffer {
             }
             return std::nullopt;
         } else {
-            for (const auto& entry : fifo_) {
-                if (KeyOf::get(entry.command) == key) {
-                    return entry.command;
+            for (const auto& command : fifo_) {
+                if (KeyOf::get(command) == key) {
+                    return command;
                 }
             }
             return std::nullopt;
@@ -195,12 +204,22 @@ class CommandBuffer {
         } else {
             const auto before = fifo_.size();
             fifo_.erase(std::remove_if(fifo_.begin(), fifo_.end(),
-                                       [key](const Entry& entry) {
-                                           return KeyOf::get(entry.command) == key;
+                                       [key](const Command& command) {
+                                           return KeyOf::get(command) == key;
                                        }),
                         fifo_.end());
             return fifo_.size() != before;
         }
+    }
+
+    // Copy coalesced patches without consuming the owner's batch or changing statistics.
+    [[nodiscard]] std::unordered_map<std::uintptr_t, Command> copy_latest() const
+        requires (Policy == CoalescePolicy::LatestWins) {
+        std::lock_guard lock(mutex_);
+        std::unordered_map<std::uintptr_t, Command> result;
+        result.reserve(latest_.size());
+        for (const auto& [key, entry] : latest_) result.emplace(key, entry.command);
+        return result;
     }
 
     [[nodiscard]] std::size_t size() const {
@@ -215,6 +234,13 @@ class CommandBuffer {
     [[nodiscard]] bool empty() const { return size() == 0; }
 
     [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+
+    // Only the owner knows when a drained FIFO batch has actually finished.
+    // Budgeted consumers acknowledge the processed prefix, including skips.
+    void acknowledge(std::size_t count) requires(Policy == CoalescePolicy::Fifo) {
+        std::lock_guard lock(mutex_);
+        stats_.applied += count;
+    }
 
     [[nodiscard]] Stats stats() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -252,7 +278,7 @@ class CommandBuffer {
     mutable std::mutex mutex_;
     std::size_t capacity_;
     std::uint64_t next_sequence_{0};
-    std::deque<Entry> fifo_;                                         ///< Fifo 专用
+    std::vector<Command> fifo_;                                      ///< Fifo 整批取出后复用容量
     std::unordered_map<std::uintptr_t, Entry> latest_;               ///< LatestWins 专用
     mutable std::vector<Entry> scratch_;                             ///< drain 复用，避免每 tick 分配
     Stats stats_{};
