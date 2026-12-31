@@ -32,7 +32,8 @@ std::string lowercase(std::string_view text) {
 bool valid_render_mode(std::string_view mode) {
     const auto value = lowercase(mode);
     return value == "path_tracing" || value == "restir" || value == "ssat" ||
-           value == "progressive_path_tracing";
+           value == "progressive_path_tracing" || value == "npr" || value == "toon" ||
+           value == "stylized";
 }
 
 bool valid_denoiser(std::string_view denoiser) {

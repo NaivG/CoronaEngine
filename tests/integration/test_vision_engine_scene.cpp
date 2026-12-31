@@ -289,7 +289,7 @@ struct VisionEngineSceneTest {
                    Corona::API::get_vision_render_mode(handle) == "restir",
                "committing denoise must preserve the selected algorithm");
 
-        for (const auto* mode : {"path_tracing", "restir", "ssat"}) {
+        for (const auto* mode : {"path_tracing", "restir", "ssat", "npr"}) {
             Corona::API::set_vision_render_mode(mode, handle);
             updates = hub.drain_camera_state_updates();
             expect(updates.size() == 1 &&
@@ -297,6 +297,20 @@ struct VisionEngineSceneTest {
                        Corona::API::get_vision_denoise(handle),
                    "ordinary algorithm switches must not enqueue or reset the denoise preference");
         }
+        for (const auto* alias : {"toon", "stylized"}) {
+            Corona::API::set_vision_render_mode(alias, handle);
+            updates = hub.drain_camera_state_updates();
+            expect(updates.size() == 1 &&
+                       updates[0].vision_render_mode == CameraVisionRenderMode::Npr,
+                   "NPR aliases must map to the npr camera render mode");
+        }
+        {
+            auto camera = Corona::find_camera(handle);
+            camera->vision_render_mode = CameraVisionRenderMode::Npr;
+        }
+        hub.publish_camera_snapshot();
+        expect(Corona::API::get_vision_render_mode(handle) == "npr",
+               "camera snapshots must serialize npr for persistence and UI");
 
         Corona::API::set_vision_denoise(true, handle);
         Corona::API::set_vision_render_mode("path_tracing", handle);
@@ -1375,7 +1389,44 @@ struct VisionEngineSceneTest {
                "engine-built return must recreate ReSTIR history");
         engine_return->renderer().integrator()->set_settings(unlit);
         render(*engine_return, "Engine-ReSTIR-return", false);
-        engine_restir.reset(); engine_pt.reset(); engine_return.reset();
+        // The stylized NPR integrator is selectable through the same engine
+        // mode switch and also stays black without geometry or light energy.
+        system.apply_vision_render_mode(CameraVisionRenderMode::Npr);
+        auto engine_npr = vision::Global::instance().pipeline_shared();
+        Vision::sync_vision_camera(*engine_npr, camera);
+        expect(engine_npr->renderer().integrator()->impl_type() == "npr" &&
+                   !engine_npr->frame_buffer()->enable_accumulation(),
+               "engine-built switch must select the npr integrator without accumulation");
+        render(*engine_npr, "Engine-NPR", false);
+        engine_restir.reset(); engine_pt.reset(); engine_return.reset(); engine_npr.reset();
+    }
+    static void check_engine_npr_mode() {
+        static ocarina::Device device;
+        vision::Global::instance().set_device(&device);
+        Corona::CameraDevice camera;
+        camera.width = 16; camera.height = 16;
+        camera.position = {0.f, 0.f, -3.f}; camera.forward = {0.f, 0.f, 1.f};
+        camera.world_up = {0.f, 1.f, 0.f}; camera.fov = 45.f;
+        OpticsSystem system;
+        expect(system.load_engine_built_vision_scene(CameraVisionRenderMode::Npr),
+               "engine-built NPR must initialize");
+        auto npr = vision::Global::instance().pipeline_shared();
+        Vision::sync_vision_camera(*npr, camera);
+        expect(npr->renderer().integrator()->impl_type() == "npr" &&
+                   !npr->frame_buffer()->enable_accumulation(),
+               "engine-built NPR must select the npr integrator without accumulation");
+        render(*npr, "Engine-NPR", false);
+        system.apply_vision_render_mode(CameraVisionRenderMode::PathTracing);
+        auto pt = vision::Global::instance().pipeline_shared();
+        expect(pt != npr && pt->renderer().integrator()->impl_type() == "pt",
+               "switching from NPR to PT must install a fresh path-tracing runtime");
+        system.apply_vision_render_mode(CameraVisionRenderMode::Npr);
+        auto npr_return = vision::Global::instance().pipeline_shared();
+        Vision::sync_vision_camera(*npr_return, camera);
+        expect(npr_return != pt && npr_return->renderer().integrator()->impl_type() == "npr",
+               "switching back from PT must restore the NPR runtime");
+        render(*npr_return, "Engine-NPR-return", false);
+        std::cout << "PASS: engine-built NPR load, render, and PT round trip\n";
     }
     static void check_shared_buffer_handoff(ocarina::Device& device) {
         // Exercise an odd buffer length and independent consumers. Each lane
@@ -2322,6 +2373,10 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--window-routing") {
             Corona::Systems::VisionEngineSceneTest::check_window_routing();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--npr-mode") {
+            Corona::Systems::VisionEngineSceneTest::check_engine_npr_mode();
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--sun-direction") {

@@ -277,8 +277,8 @@ struct MoveState {
     bool collided{false};
 };
 
-/// Rendering choices for one camera. `render_mode`: path_tracing / restir / ssat /
-/// progressive_path_tracing / svgf; `denoiser`: scene / svgf / reblur / relax.
+/// Rendering choices for one camera. `render_mode`: restir / npr / path_tracing / ssat /
+/// progressive_path_tracing; `denoiser`: scene / reblur / relax.
 struct VisionSettings {
     std::string render_mode{"restir"};
     std::string denoiser{"relax"};

@@ -82,6 +82,16 @@ set_tests_properties(VisionRelaxHelpers VisionRelaxPrepass VisionRelaxTemporal V
     WORKING_DIRECTORY "$<TARGET_FILE_DIR:corona_vision_relax_tests>"
     RUN_SERIAL TRUE TIMEOUT 120)
 
+add_executable(corona_vision_npr_tests test_vision_npr.cpp)
+target_include_directories(corona_vision_npr_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/vision)
+target_link_libraries(corona_vision_npr_tests PRIVATE
+    corona::engine vision-all_libs)
+add_test(NAME VisionNprTests COMMAND corona_vision_npr_tests --self-test)
+set_tests_properties(VisionNprTests PROPERTIES
+    WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision-integrator-npr>"
+    RUN_SERIAL TRUE TIMEOUT 900)
+
 add_executable(corona_vision_shader_binding_tests
     test_vision_shader_bindings.cpp test_vision_shader_comments.cpp)
 target_link_libraries(corona_vision_shader_binding_tests PRIVATE corona-gpu-runtime Horizon::ocarina-include)

@@ -118,6 +118,11 @@ int main() {
     CHECK(read_vision.render_mode == "path_tracing");
     CHECK(read_vision.denoiser == "reblur");
     CHECK(read_vision.denoise);
+    vision.render_mode = "npr";
+    CHECK(camera.set_vision(vision) == Status::Ok);
+    engine.tick(0.0);
+    engine.tick(0.0);
+    CHECK(camera.vision().render_mode == "npr");
 
     // Screenshot requests are asynchronous: argument/camera errors are synchronous, the actual
     // capture completes through a promise and is polled via screenshot_state().

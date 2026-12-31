@@ -136,10 +136,12 @@ void Pipeline::invalidate_dynamic_geometry() noexcept {
     auto *previous_renderer = active_renderer_;
     auto *previous_sensor = scene_view_.sensor_override_;
     auto invalidate_if_needed = [&] {
-        // PT and ReSTIR reproject rigid and skinned surfaces. Topology changes
-        // still invalidate the per-view history in prepare_motion_history().
+        // PT, ReSTIR and NPR reproject rigid and skinned surfaces. Topology
+        // changes still invalidate per-view history in prepare_motion_history().
         const auto type = integrator()->impl_type();
-        if (frame_buffer()->enable_accumulation() || (type != "pt" && type != "rt")) invalidate();
+        if (frame_buffer()->enable_accumulation() ||
+            (type != "pt" && type != "rt" && type != "npr"))
+            invalidate();
     };
     activate_view_context(0u);
     invalidate_if_needed();

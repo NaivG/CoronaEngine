@@ -354,6 +354,7 @@ enum class CameraVisionRenderMode : uint8_t {
     SSAT,
     ProgressivePathTracing,
     ReSTIR,
+    Npr,
 };
 
 enum class CameraVisionDenoiser : uint8_t { Scene, ReBLUR, ReLAX };

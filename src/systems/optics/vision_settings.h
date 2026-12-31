@@ -12,9 +12,10 @@
 #include <vector>
 
 namespace Corona::API {
-/// New cameras use ReSTIR with RELAX enabled.
+/// New cameras use ReSTIR with RELAX enabled; the stylized "npr" integrator remains selectable.
 /// Set the Vision algorithm without changing independent denoise/accumulation preferences.
-/// Legacy "progressive_path_tracing" selects "path_tracing" and enables accumulation; "ssat" remains supported.
+/// Legacy "progressive_path_tracing" selects "path_tracing" and enables accumulation; "ssat" and
+/// "npr" (aliases "toon"/"stylized") select their respective Vision integrators.
 void set_vision_render_mode(const std::string& mode, EntityId camera_handle = 0);
 
 /// 获取当前 camera 请求的 Vision 渲染技术。

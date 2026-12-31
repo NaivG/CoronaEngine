@@ -564,9 +564,14 @@ auto match_published_meshes(::vision::Scene& scene, std::vector<PreparedGroup>& 
                     // Preserve an actor's private vertex and index allocations
                     // across unrelated spawns. Never intern writable meshes by
                     // content, and consume an old binding at most once.
+                    const auto instance_prefix = "corona-node:" + std::to_string(prepared.geometry_handle) + ":" +
+                                                 std::to_string(draw.draw_index);
+                    const auto prior_name = prior ? prior->name() : ::vision::string{};
+                    const bool same_instance_name =
+                        prior_name.compare(0, instance_prefix.size(), instance_prefix) == 0 &&
+                        (prior_name.size() == instance_prefix.size() || prior_name[instance_prefix.size()] == ' ');
                     if (software && prior && !prior->has_emission() && !keep.contains(staged.get()) &&
-                        prior->name() == "corona-node:" + std::to_string(prepared.geometry_handle) + ":" +
-                                         std::to_string(draw.draw_index)) {
+                        same_instance_name) {
                         const auto current = prior->mesh();
                         if (current && current->deformable() && !keep.contains(current.get()) &&
                             same(current->vertices(), staged->vertices()) &&
@@ -717,7 +722,14 @@ void append_prepared_group(::vision::Scene& scene, PreparedGroup& prepared_group
         for (const auto& source : prepared.instances) {
             auto instance = std::make_shared<::vision::ShapeInstance>(meshes.at(source.mesh_index));
             instance->set_o2w(source.o2w);
-            instance->set_name("corona-node:" + std::to_string(prepared.geometry_handle) + ":" + std::to_string(source.draw_index));
+            auto instance_name = "corona-node:" + std::to_string(prepared.geometry_handle) + ":" +
+                                 std::to_string(source.draw_index);
+            const auto& source_mesh = prepared.meshes.at(source.mesh_index);
+            if (source_mesh.material && !source_mesh.material->source.name.empty()) {
+                instance_name += ' ';
+                instance_name += source_mesh.material->source.name;
+            }
+            instance->set_name(instance_name);
             const auto& material = materials.at(source.mesh_index);
             // The registry interns identical materials. Unchanged cutouts elsewhere
             // in the scene must not invalidate an edit to an opaque surface.

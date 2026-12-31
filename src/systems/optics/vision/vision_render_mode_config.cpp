@@ -12,6 +12,8 @@ std::string_view vision_render_mode_name(CameraVisionRenderMode mode) noexcept {
             return "progressive_path_tracing";
         case CameraVisionRenderMode::SSAT:
             return "ssat";
+        case CameraVisionRenderMode::Npr:
+            return "npr";
         case CameraVisionRenderMode::PathTracing:
         default:
             return "path_tracing";
@@ -90,6 +92,8 @@ void configure_vision_scene_for_mode(::vision::DataWrap& data,
     auto& integrator = ensure_vision_json_object(render, "integrator");
     if (mode == CameraVisionRenderMode::ReSTIR) {
         integrator["type"] = "rt";
+    } else if (mode == CameraVisionRenderMode::Npr) {
+        integrator["type"] = "npr";
     } else if (mode == CameraVisionRenderMode::PathTracing ||
                mode == CameraVisionRenderMode::ProgressivePathTracing) {
         integrator["type"] = "pt";

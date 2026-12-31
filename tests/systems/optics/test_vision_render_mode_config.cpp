@@ -264,6 +264,31 @@ void mode_names_and_denoise_flags_are_stable() {
     expect(Corona::Systems::Vision::vision_render_mode_uses_denoise(
                CameraVisionRenderMode::SSAT),
            "ssat should enable denoise");
+    expect(Corona::Systems::Vision::vision_render_mode_name(
+               CameraVisionRenderMode::Npr) == "npr",
+           "npr mode name should be stable");
+    expect(!Corona::Systems::Vision::vision_render_mode_uses_denoise(
+               CameraVisionRenderMode::Npr),
+           "npr must not implicitly enable the path-tracing denoiser");
+}
+
+void npr_selects_the_stylized_integrator_and_disables_accumulation() {
+    auto data = make_base_scene();
+    data["render"]["integrator"]["type"] = "rt";
+    data["pipeline"]["param"]["frame_buffer"]["param"]["accumulation"] = true;
+    data["render"]["integrator"]["param"]["direct"]["M_light"] = 12;
+    Corona::Systems::Vision::configure_vision_scene_for_mode(
+        data, CameraVisionRenderMode::Npr);
+    vision::ProjectDesc desc;
+    Corona::Tests::configure_vision_test_project(desc, data);
+    expect(desc.renderer_desc.integrator_desc.sub_type == "npr",
+           "NPR must instantiate the npr integrator");
+    expect(!desc.output_desc.denoise,
+           "NPR must not request path-tracing denoise");
+    expect(!desc.pipeline_desc.frame_buffer_desc["accumulation"].as_bool(),
+           "NPR must disable progressive path-tracing accumulation");
+    expect(data["render"]["integrator"]["param"]["direct"]["M_light"] == 12,
+           "NPR must preserve unrelated authored scene parameters");
 }
 
 void lightfield_settings_survive_mode_changes() {
@@ -313,11 +338,13 @@ int main() {
     }
     for (const auto mode : {CameraVisionRenderMode::PathTracing,
                             CameraVisionRenderMode::ReSTIR,
-                            CameraVisionRenderMode::ProgressivePathTracing}) {
+                            CameraVisionRenderMode::ProgressivePathTracing,
+                            CameraVisionRenderMode::Npr}) {
         expect(!Corona::Systems::Vision::vision_render_mode_uses_denoise(mode),
-               "ray tracing algorithm selection must not implicitly enable denoise");
+               "algorithm selection must not implicitly enable denoise");
     }
     selecting_pt_overrides_a_restir_source_integrator();
+    npr_selects_the_stylized_integrator_and_disables_accumulation();
     restir_selects_rt_and_preserves_scene_parameters();
     progressive_pt_enables_accumulation_without_denoise();
     mode_names_and_denoise_flags_are_stable();

@@ -298,8 +298,10 @@ void bind_pipeline_scene_resource_early(
     -> ocarina::SP<vision::Pipeline> {
     auto project_desc = make_default_vision_project_desc();
     project_desc.renderer_desc.integrator_desc.sub_type =
-        mode == Corona::CameraVisionRenderMode::ReSTIR ? "rt" : "pt";
-    if (mode == Corona::CameraVisionRenderMode::ReSTIR) {
+        mode == Corona::CameraVisionRenderMode::ReSTIR ? "rt" :
+        mode == Corona::CameraVisionRenderMode::Npr ? "npr" : "pt";
+    if (mode == Corona::CameraVisionRenderMode::ReSTIR ||
+        mode == Corona::CameraVisionRenderMode::Npr) {
         auto data = vision::DataWrap::object();
         Corona::Systems::Vision::configure_vision_scene_for_mode(data, mode);
         project_desc.renderer_desc.integrator_desc.init(
@@ -2748,10 +2750,13 @@ void OpticsSystem::run_vision_frame(uint64_t frame_index,
             key.authored_media = scene->authored_media;
             key.authored_media_revision = scene->authored_media_revision;
         }
-        // ReSTIR capability checks must run on the requested integrator, even
-        // when another camera selected the primary runtime for this frame.
-        const bool different_integrator = (view.vision_mode == CameraVisionRenderMode::ReSTIR) !=
-                                          (surface_runtime.mode == CameraVisionRenderMode::ReSTIR);
+        // ReSTIR capability checks and NPR shading must run on the requested
+        // integrator, even when another camera selected the primary runtime.
+        const bool different_integrator =
+            ((view.vision_mode == CameraVisionRenderMode::ReSTIR) !=
+             (surface_runtime.mode == CameraVisionRenderMode::ReSTIR)) ||
+            ((view.vision_mode == CameraVisionRenderMode::Npr) !=
+             (surface_runtime.mode == CameraVisionRenderMode::Npr));
         if (view.participating_media || different_integrator) {
             runtime = &get_or_create_runtime(key);
             if (!runtime->pipeline && !initialize_engine_built_vision_runtime(*runtime, key)) {
@@ -2895,8 +2900,10 @@ void OpticsSystem::apply_vision_render_mode(CameraVisionRenderMode mode) {
     {
         // A different integrator needs a new renderer descriptor as well as new
         // base/view contexts. Rekeying the old runtime only changes its label.
-        if ((mode == CameraVisionRenderMode::ReSTIR) !=
-            (current_vision_render_mode_ == CameraVisionRenderMode::ReSTIR)) {
+        if (((mode == CameraVisionRenderMode::ReSTIR) !=
+             (current_vision_render_mode_ == CameraVisionRenderMode::ReSTIR)) ||
+            ((mode == CameraVisionRenderMode::Npr) !=
+             (current_vision_render_mode_ == CameraVisionRenderMode::Npr))) {
             (void)load_engine_built_vision_scene(mode);
             return;
         }

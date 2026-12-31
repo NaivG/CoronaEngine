@@ -46,6 +46,9 @@ Corona::CameraVisionRenderMode parse_vision_render_mode(const std::string& mode)
     if (value == "ssat" || value == "vision_ssat") {
         return Corona::CameraVisionRenderMode::SSAT;
     }
+    if (value == "npr" || value == "toon" || value == "stylized") {
+        return Corona::CameraVisionRenderMode::Npr;
+    }
     return Corona::CameraVisionRenderMode::PathTracing;
 }
 
@@ -57,6 +60,8 @@ std::string vision_render_mode_to_string(Corona::CameraVisionRenderMode mode) {
             return "path_tracing";
         case Corona::CameraVisionRenderMode::SSAT:
             return "ssat";
+        case Corona::CameraVisionRenderMode::Npr:
+            return "npr";
         case Corona::CameraVisionRenderMode::PathTracing:
         default:
             return "path_tracing";
