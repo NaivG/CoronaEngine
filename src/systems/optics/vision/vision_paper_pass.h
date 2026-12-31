@@ -88,7 +88,12 @@ class VisionPaperPass {
                                                  ocarina::make_uint2(1u), sizeof(ocarina::float4));
         Frame frame{input, shared_vision_buffer(source), guides.native()};
         Commands commands;
-        has_atmosphere = vision_lighting_mode(environment) == VisionLightingMode::Atmosphere;
+        // NPR renders its own stylized sky/lighting. Compositing the physical
+        // Hillaire atmosphere over it injects sky_intensity-scaled radiance into
+        // the background, which drives display auto-exposure and darkens the
+        // stylized character. Keep the NPR frame untouched for presentation.
+        has_atmosphere = vision_lighting_mode(environment) == VisionLightingMode::Atmosphere &&
+                         pipeline.renderer().integrator()->impl_type() != "npr";
         if (has_atmosphere) {
             if (!atmosphere_) {
                 atmosphere_ = std::make_unique<Atmosphere>();

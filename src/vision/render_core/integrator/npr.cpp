@@ -512,8 +512,6 @@ private:
         const float shadow_threshold = shadow_threshold_;
         const float lit_threshold = lit_threshold_;
         const float key_white_mix = key_white_mix_;
-        const float3 shadow_tint = shadow_tint_;
-        const float3 ambient_tint = ambient_tint_;
         const float3 virtual_key_direction = virtual_key_direction_;
         const float sky_exposure = sky_exposure_;
         const float sky_strength = sky_strength_;
@@ -561,9 +559,8 @@ private:
                 $return();
             };
 
-            Float3 key_dir = virtual_key_direction;
-            Float3 key_rgb = make_float3(0.f);
-            Float env_present = 0.f;
+            Float3 sun_dir = virtual_key_direction;
+            Float3 sun_rgb = make_float3(0.f);
             if (has_directional_key) {
                 LightSampleContext key_ref;
                 key_ref.pos = origin;
@@ -571,34 +568,10 @@ private:
                 key_ref.ns = key_ref.ng;
                 LightSample key_sample = light_sampler->sample_wi(
                     SampledLight{key_light_index, 1.f}, key_ref, make_float2(0.5f), swl);
-                key_dir = normalize(key_sample.p_light - key_ref.pos);
-                key_rgb = max(spectrum()->linear_srgb(key_sample.eval.L, swl), make_float3(0.f));
-                if (has_env_light) {
-                    const Float3 probe_dir = make_float3(0.f, 1.f, 0.f);
-                    LightSampleContext env_ref;
-                    env_ref.pos = origin;
-                    env_ref.ng = probe_dir;
-                    env_ref.ns = probe_dir;
-                    LightEval env_eval = light_sampler->evaluate_miss_wi(env_ref, probe_dir, swl, LightEvalMode::L);
-                    const Float3 env_probe = max(spectrum()->linear_srgb(env_eval.L, swl), make_float3(0.f));
-                    env_present = select(npr_max3(env_probe) > 1e-5f, 1.f, 0.f);
-                }
-            } else if (has_env_light) {
-                LightSampleContext key_ref;
-                key_ref.pos = origin;
-                key_ref.ng = key_dir;
-                key_ref.ns = key_dir;
-                LightEval key_eval = light_sampler->evaluate_miss_wi(key_ref, key_dir, swl, LightEvalMode::L);
-                key_rgb = max(spectrum()->linear_srgb(key_eval.L, swl), make_float3(0.f));
-                env_present = select(npr_max3(key_rgb) > 1e-5f, 1.f, 0.f);
+                sun_dir = normalize(key_sample.p_light - key_ref.pos);
+                sun_rgb = max(spectrum()->linear_srgb(key_sample.eval.L, swl), make_float3(0.f));
             }
-            const Float key_max = npr_max3(key_rgb);
-            const Float key_on = select(key_max > 1e-5f, 1.f, 0.f);
-            const Float light_present = max(key_on, env_present);
-            Float3 key_tint = key_rgb / max(key_max, 1e-5f);
-            key_tint = npr_mix(key_white_mix, key_tint, make_float3(1.f));
-
-            auto sky_radiance = [&](const Float3 &dir) {
+            auto eval_env = [&](const Float3 &dir) {
                 Float3 env = make_float3(0.f);
                 if (has_env_light) {
                     LightSampleContext ref;
@@ -608,16 +581,69 @@ private:
                     LightEval ev = light_sampler->evaluate_miss_wi(ref, dir, swl, LightEvalMode::L);
                     env = max(spectrum()->linear_srgb(ev.L, swl), make_float3(0.f));
                 }
-                const Float3 env_display = (make_float3(1.f) - exp(-env * sky_exposure)) * env_present;
+                return env;
+            };
+            // Spherical average probe of the actual environment light. Using
+            // live sampler evaluations keeps the stylized ambient/background
+            // in sync with sky color/intensity edits without a shader rebuild.
+            Float3 env_avg = make_float3(0.f);
+            if (has_env_light) {
+                env_avg = (eval_env(make_float3(1.f, 0.f, 0.f)) +
+                           eval_env(make_float3(-1.f, 0.f, 0.f)) +
+                           eval_env(make_float3(0.f, 1.f, 0.f)) +
+                           eval_env(make_float3(0.f, -1.f, 0.f)) +
+                           eval_env(make_float3(0.f, 0.f, 1.f)) +
+                           eval_env(make_float3(0.f, 0.f, -1.f))) * (1.f / 6.f);
+            }
+            const Float sun_max = npr_max3(sun_rgb);
+            const Float sun_on = select(sun_max > 1e-5f, 1.f, 0.f);
+            const Float3 sun_hue = sun_rgb / max(sun_max, 1e-5f);
+            const Float3 sun_tint = npr_mix(key_white_mix, sun_hue, make_float3(1.f));
+            const Float sun_energy = (1.f - exp(-sun_max)) * sun_on;
+            const Float env_max = npr_max3(env_avg);
+            const Float env_on = select(env_max > 1e-5f, 1.f, 0.f);
+            const Float3 env_hue = env_avg / max(env_max, 1e-5f);
+            const Float env_energy = (1.f - exp(-env_max)) * env_on;
+            const Float3 env_tint = npr_mix(key_white_mix, env_hue, make_float3(1.f));
+            const Float3 env_light = env_hue * env_energy;
+            // A directional sun drives the cel bands when it has energy. A
+            // zero-energy sun falls back to the environment light along the
+            // virtual key direction, preserving the env-only stylized look.
+            const Bool use_sun_key = sun_on > 0.5f;
+            const Float3 key_dir = select(use_sun_key, sun_dir, virtual_key_direction);
+            const Float3 key_tint = select(use_sun_key, sun_tint, env_tint);
+            const Float key_energy = select(use_sun_key, sun_energy, env_energy);
+
+            // Elevation-compensated stylized key direction: normalize the sun's
+            // horizontal component while keeping its vertical component, so a
+            // higher sun lights top surfaces more without dropping vertical
+            // character/prop surfaces down the cel ramp. Real key_dir is still
+            // used for cast shadows and specular highlights.
+            auto stylize_key_direction = [&](const Float3 &dir) {
+                const Float3 up = make_float3(0.f, 1.f, 0.f);
+                const Float3 horizontal = dir - up * dir.y;
+                const Float horizontal_len = length(horizontal);
+                return select(horizontal_len > 1e-4f,
+                              horizontal / max(horizontal_len, 1e-4f) + up * dir.y,
+                              dir);
+            };
+            const Float3 shade_dir = select(use_sun_key, stylize_key_direction(key_dir), key_dir);
+
+            auto sky_radiance = [&](const Float3 &dir) {
+                const Float3 env = eval_env(dir);
+                const Float3 env_display = make_float3(1.f) - exp(-env * sky_exposure);
                 const Float up = npr_smoothstep(0.0f, 0.24f, dir.y);
                 Float3 gradient = npr_mix(up, sky_horizon, sky_top);
                 const Float below = npr_smoothstep(0.0f, 0.25f, -dir.y);
                 gradient = npr_mix(below, gradient, sky_ground);
-                Float3 sky = npr_mix(sky_gradient_mix, env_display, gradient * env_present) * sky_strength;
+                // The stylized gradient is tinted and scaled by the live
+                // environment radiance instead of emitting a fixed palette
+                // over black skies or ignoring environment color changes.
+                Float3 sky = npr_mix(sky_gradient_mix, env_display, gradient * env_light) * sky_strength;
                 // The sharp sun halo/disc is only for the primary background.
                 // At one GI sample per low-res pixel it becomes rare colored
                 // fireflies on smooth surfaces, so indirect miss radiance uses
-                // the smooth sky gradient only.
+                // the smooth environment/sky response only.
                 return sky;
             };
             auto stylize_albedo = [&](const Float3 &source) {
@@ -657,10 +683,10 @@ private:
                         gN = select(dot(gN, git.wo) < 0.f, -gN, gN);
                         const Uint albedo_index = min(gi_hit.inst_id, instance_albedo_size_ - 1u);
                         const Float3 gAlb = stylize_albedo(instance_albedo_.read(albedo_index).xyz());
-                        const Float gndl = saturate(dot(gN, key_dir));
+                        const Float gndl = saturate(dot(gN, shade_dir));
                         const Float gband = npr_smoothstep(shadow_threshold, lit_threshold, gndl);
-                        const Float3 gLight = key_tint * key_on * (0.18f + 0.82f * gband) +
-                                              (ambient_tint * 0.35f + shadow_tint * 0.12f) * light_present;
+                        const Float3 gLight = key_tint * key_energy * (0.18f + 0.82f * gband) +
+                                              env_avg * env_on;
                         radiance = gAlb * gLight;
                         $if(git.has_emission()) {
                             LightSampleContext geref;
@@ -926,13 +952,14 @@ private:
             TriangleHitVar hit = param.visibility_buffer.read(index);
             const Float3 origin = ray->origin();
 
-            // Choose the key light direction/tint. A directional sun is used
-            // directly; otherwise a fixed virtual key samples the environment
-            // so environment-only scenes still get clean, noise-free bands.
-            // A zero-energy sun/environment is honored (unlit scenes stay black).
-            Float3 key_dir = virtual_key_direction;
-            Float3 key_rgb = make_float3(0.f);
-            Float env_present = 0.f;
+            // Choose the key light direction/color from real scene lights.
+            // The directional sun drives the cel bands when it has energy;
+            // otherwise the environment light is used along a fixed virtual
+            // key direction so environment-only scenes still get clean bands.
+            // Sun and environment energy/color are both derived live from the
+            // light sampler, including zero-energy (unlit) scenes.
+            Float3 sun_dir = virtual_key_direction;
+            Float3 sun_rgb = make_float3(0.f);
             if (has_directional_key) {
                 LightSampleContext key_ref;
                 key_ref.pos = origin;
@@ -940,34 +967,10 @@ private:
                 key_ref.ns = key_ref.ng;
                 LightSample key_sample = light_sampler->sample_wi(
                     SampledLight{key_light_index, 1.f}, key_ref, make_float2(0.5f), swl);
-                key_dir = normalize(key_sample.p_light - key_ref.pos);
-                key_rgb = max(spectrum()->linear_srgb(key_sample.eval.L, swl), make_float3(0.f));
-                if (has_env_light) {
-                    const Float3 probe_dir = make_float3(0.f, 1.f, 0.f);
-                    LightSampleContext env_ref;
-                    env_ref.pos = origin;
-                    env_ref.ng = probe_dir;
-                    env_ref.ns = probe_dir;
-                    LightEval env_eval = light_sampler->evaluate_miss_wi(env_ref, probe_dir, swl, LightEvalMode::L);
-                    const Float3 env_probe = max(spectrum()->linear_srgb(env_eval.L, swl), make_float3(0.f));
-                    env_present = select(npr_max3(env_probe) > 1e-5f, 1.f, 0.f);
-                }
-            } else if (has_env_light) {
-                LightSampleContext key_ref;
-                key_ref.pos = origin;
-                key_ref.ng = key_dir;
-                key_ref.ns = key_dir;
-                LightEval key_eval = light_sampler->evaluate_miss_wi(key_ref, key_dir, swl, LightEvalMode::L);
-                key_rgb = max(spectrum()->linear_srgb(key_eval.L, swl), make_float3(0.f));
-                env_present = select(npr_max3(key_rgb) > 1e-5f, 1.f, 0.f);
+                sun_dir = normalize(key_sample.p_light - key_ref.pos);
+                sun_rgb = max(spectrum()->linear_srgb(key_sample.eval.L, swl), make_float3(0.f));
             }
-            const Float key_max = npr_max3(key_rgb);
-            const Float key_on = select(key_max > 1e-5f, 1.f, 0.f);
-            const Float light_present = max(key_on, env_present);
-            Float3 key_tint = key_rgb / max(key_max, 1e-5f);
-            key_tint = npr_mix(key_white_mix, key_tint, make_float3(1.f));
-
-            auto sky_radiance = [&](const Float3 &dir, bool include_sun) {
+            auto eval_env = [&](const Float3 &dir) {
                 Float3 env = make_float3(0.f);
                 if (has_env_light) {
                     LightSampleContext ref;
@@ -977,14 +980,61 @@ private:
                     LightEval ev = light_sampler->evaluate_miss_wi(ref, dir, swl, LightEvalMode::L);
                     env = max(spectrum()->linear_srgb(ev.L, swl), make_float3(0.f));
                 }
-                const Float3 env_display = (make_float3(1.f) - exp(-env * sky_exposure)) * env_present;
+                return env;
+            };
+            Float3 env_avg = make_float3(0.f);
+            if (has_env_light) {
+                env_avg = (eval_env(make_float3(1.f, 0.f, 0.f)) +
+                           eval_env(make_float3(-1.f, 0.f, 0.f)) +
+                           eval_env(make_float3(0.f, 1.f, 0.f)) +
+                           eval_env(make_float3(0.f, -1.f, 0.f)) +
+                           eval_env(make_float3(0.f, 0.f, 1.f)) +
+                           eval_env(make_float3(0.f, 0.f, -1.f))) * (1.f / 6.f);
+            }
+            const Float sun_max = npr_max3(sun_rgb);
+            const Float sun_on = select(sun_max > 1e-5f, 1.f, 0.f);
+            const Float3 sun_hue = sun_rgb / max(sun_max, 1e-5f);
+            const Float3 sun_tint = npr_mix(key_white_mix, sun_hue, make_float3(1.f));
+            const Float sun_energy = (1.f - exp(-sun_max)) * sun_on;
+            const Float3 sun_light = sun_hue * sun_energy;
+            const Float env_max = npr_max3(env_avg);
+            const Float env_on = select(env_max > 1e-5f, 1.f, 0.f);
+            const Float3 env_hue = env_avg / max(env_max, 1e-5f);
+            const Float env_energy = (1.f - exp(-env_max)) * env_on;
+            const Float3 env_tint = npr_mix(key_white_mix, env_hue, make_float3(1.f));
+            const Float3 env_light = env_hue * env_energy;
+            const Bool use_sun_key = sun_on > 0.5f;
+            const Float3 key_dir = select(use_sun_key, sun_dir, virtual_key_direction);
+            const Float3 key_tint = select(use_sun_key, sun_tint, env_tint);
+            const Float key_energy = select(use_sun_key, sun_energy, env_energy);
+
+            // Elevation-compensated stylized key direction (see lighting pass):
+            // normalize the sun's horizontal component while keeping its
+            // vertical component so raising the sun does not darken vertical
+            // character/prop surfaces. Cast shadows and specular highlights
+            // continue to use the real key_dir.
+            auto stylize_key_direction = [&](const Float3 &dir) {
+                const Float3 up = make_float3(0.f, 1.f, 0.f);
+                const Float3 horizontal = dir - up * dir.y;
+                const Float horizontal_len = length(horizontal);
+                return select(horizontal_len > 1e-4f,
+                              horizontal / max(horizontal_len, 1e-4f) + up * dir.y,
+                              dir);
+            };
+            const Float3 compensated_key_dir = select(use_sun_key, stylize_key_direction(key_dir), key_dir);
+
+            auto sky_radiance = [&](const Float3 &dir, bool include_sun) {
+                const Float3 env = eval_env(dir);
+                const Float3 env_display = make_float3(1.f) - exp(-env * sky_exposure);
                 const Float up = npr_smoothstep(0.0f, 0.24f, dir.y);
                 Float3 gradient = npr_mix(up, sky_horizon, sky_top);
                 const Float below = npr_smoothstep(0.0f, 0.25f, -dir.y);
                 gradient = npr_mix(below, gradient, sky_ground);
-                Float3 sky = npr_mix(sky_gradient_mix, env_display, gradient * env_present) * sky_strength;
+                // Stylized gradient is modulated by live environment energy
+                // and hue, so the sky faithfully follows the environment light.
+                Float3 sky = npr_mix(sky_gradient_mix, env_display, gradient * env_light) * sky_strength;
                 if (include_sun) {
-                    const Float cos_sun = dot(dir, key_dir);
+                    const Float cos_sun = dot(dir, sun_dir);
                     const Float cp = saturate(cos_sun);
                     const Float cp2 = cp * cp;
                     const Float cp4 = cp2 * cp2;
@@ -993,7 +1043,9 @@ private:
                     const Float cp32 = cp16 * cp16;
                     const Float halo = cp32 * 0.55f + cp8 * 0.10f;
                     const Float disc = npr_smoothstep(0.9980f, 0.9992f, cos_sun);
-                    sky += key_on * key_tint * ((halo + disc) * sun_glow);
+                    // Solar glow belongs to the actual directional light only:
+                    // an environment-only scene has no fake sun disc.
+                    sky += sun_light * ((halo + disc) * sun_glow);
                 }
                 return sky;
             };
@@ -1190,10 +1242,10 @@ private:
             // Asset-free flat-face approximation: compress the vertical light
             // component on face-domain materials so the cel shadow sweeps more
             // horizontally across the face (world/camera up fallback).
-            Float3 shade_dir = key_dir;
+            Float3 shade_dir = compensated_key_dir;
             $if(abs(domain - 1.f) < 0.5f) {
                 const Float3 up = camera->device_up();
-                shade_dir = normalize(key_dir - up * (dot(key_dir, up) * 0.65f));
+                shade_dir = normalize(shade_dir - up * (dot(shade_dir, up) * 0.65f));
             };
             Float T = saturate(dot(N, shade_dir) * 0.5f + 0.5f + shade_bias);
 
@@ -1250,10 +1302,14 @@ private:
             const Float skin_mix = is_face_or_skin * 0.6f;
             half_light = npr_mix(skin_mix, half_light, key_tint * make_float3(0.74f, 0.58f, 0.54f));
             shadow_light = npr_mix(skin_mix, shadow_light, key_tint * make_float3(0.40f, 0.27f, 0.25f));
-            const Float3 direct = (lit_w * lit_light + half_w * half_light + shadow_w * shadow_light) * key_on;
+            const Float3 direct = (lit_w * lit_light + half_w * half_light + shadow_w * shadow_light) * key_energy;
 
+            // Ambient illumination comes from the live environment light.
+            // Its color and energy are preserved (zero-energy environments add
+            // nothing), while ambient_strength/ambient_tint retain art control.
+            const Float3 ambient_light = env_avg * env_on;
             Float3 color = albedo * direct +
-                           albedo * ambient_tint * (ambient_strength * light_present * ao_env);
+                           albedo * ambient_tint * ambient_light * (ambient_strength * ao_env);
 
             // Material-aware stylized specular highlight. Roughness controls both
             // width and strength so cloth/skin no longer looks oily/plastic.
@@ -1263,7 +1319,7 @@ private:
                 const Float power = max(spec_power * (0.25f + 1.75f * smoothness * smoothness), 2.f);
                 const Float spec_raw = pow(ndh, power);
                 const Float spec_w = npr_smoothstep(spec_threshold - 0.06f, spec_threshold + 0.06f, spec_raw);
-                const Float spec_vis = key_on * max(1.f - shadow_w, 0.f) * shadow_visibility * row3.z;
+                const Float spec_vis = key_energy * max(1.f - shadow_w, 0.f) * shadow_visibility * row3.z;
                 const Float3 spec_hue = surface_specular / max(spec_luma, 1e-4f);
                 const Float3 spec_col = npr_mix(0.65f, key_tint, make_float3(1.f)) *
                                         npr_mix(0.35f, make_float3(1.f), spec_hue);
@@ -1317,18 +1373,19 @@ private:
                     const Float rim_w = fresnel * depth_fade * side_gate * shadow_gate * ao_gate *
                                         row2.x * row2.y;
                     const Float3 rim_col = npr_mix(0.55f, key_tint, rim_tint);
-                    color += rim_col * (rim_w * rim_strength * key_on);
+                    color += rim_col * (rim_w * rim_strength * key_energy);
                 };
             }
 
             if (gi_enabled) {
-                color += diffuse_albedo * indirect * (gi_strength * light_present * ao_env);
+                color += diffuse_albedo * indirect * (gi_strength * ao_env);
             }
 
-            // Optional depth fog into the stylized horizon color.
+            // Optional depth fog into the stylized horizon color. The fog
+            // contribution also follows the environment light energy.
             if (fog_density > 0.f) {
                 const Float fog = 1.f - exp(-depth * fog_density);
-                color = npr_mix(fog, color, sky_horizon * (sky_strength * light_present));
+                color = npr_mix(fog, color, sky_horizon * env_light * sky_strength);
             }
 
             color += emission;
@@ -1688,7 +1745,11 @@ public:
             }
         });
         has_directional_key_ = key_light_index_ != InvalidUI32;
-        has_env_light_ = light_sampler->env_light() != nullptr;
+        // A directional light is also an Infinite Environment subclass; it is
+        // the sun/key light, not a background environment. Only a non-delta
+        // environment (spherical/HDR sky) counts as environment illumination.
+        const Environment *env_light = light_sampler->env_light();
+        has_env_light_ = env_light != nullptr && !env_light->match(LightType::DeltaDirection);
         update_instance_albedo_table();
         update_instance_npr_table();
         OC_INFO_FORMAT("NPR compile: gi_rays={}, ao_rays={}, shadows={}, outline={}, history={}, lighting_scale={}, filter_radius={}, gi_clamp={}, key_light={}, env={}",
