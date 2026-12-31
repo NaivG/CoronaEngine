@@ -23,7 +23,8 @@ void store_history(Var<FilterParam> &p, const Uint &idx, const Var<PersistentHis
 }
 
 Shader<void(FilterParam)> compile_clamp(Device &device, bool compact) {
-    Kernel clamp_history = [compact](Var<FilterParam> p) {
+    Kernel clamp_history = [compact](Var<FilterParam> args) {
+        FilterView p{std::move(args)};
         ocarina::configure_block(16u, 8u);
         Uint2 local = thread_idx().xy();
         Int2 pixel = make_int2(dispatch_idx().xy());
@@ -43,8 +44,9 @@ Shader<void(FilterParam)> compile_clamp(Device &device, bool compact) {
         SharedArray<uint4, 240> tile_d, tile_s;
         Uint lane = local.y * 16u + local.x;
         auto preload = [&](const Uint &offset) {
-            Uint tap = pixel_index(origin + make_int2(offset % 20u, offset / 20u) - 2, p.size);
-            Bool valid = compact ? as<float>(field2d_view(p.spatial).read_at(tap).y) > 0.f : field2d_view(p.positions).read_at(tap).w > 0.f;
+            Int2 pos = origin + make_int2(offset % 20u, offset / 20u) - 2;
+            Uint tap = pixel_index(pos, p.size);
+            Bool valid = compact ? p.spatial.read(pos).depth() > 0.f : field2d_view(p.positions).read_at(tap).w > 0.f;
             if (compact) {
                 // Keep both half samples in the tile. Noisy alpha isn't used
                 // by the moments and can carry validity, leaving the fast
@@ -76,7 +78,7 @@ Shader<void(FilterParam)> compile_clamp(Device &device, bool compact) {
         synchronize_block(true);
         $if(any(dispatch_idx().xy() >= p.size)) { $return(); };
         Uint idx = pixel_index(pixel, p.size);
-        Bool missing = compact ? as<float>(field2d_view(p.spatial).read_at(idx).y) <= 0.f : empty_plane(p, idx);
+        Bool missing = compact ? p.spatial.read(pixel).depth() <= 0.f : empty_plane(p, idx);
         $if(missing) { $return(); };
         Var<TemporalData> data;
         Var<PersistentHistory> persistent;
@@ -188,18 +190,16 @@ Shader<void(FilterParam)> compile_clamp(Device &device, bool compact) {
 }
 }
 
-void Filter::compile_history_clamping(Device &device) {
-    clamp_ = compile_clamp(device, false);
-    compact_clamp_ = compile_clamp(device, true);
-
+static Shader<void(FilterParam)> compile_firefly(Device &device, bool compact) {
     // The clamped slow buffers already provide the immutable copy needed by
     // RCRS. Fast-history scratch is no longer consumed after clamping.
-    Kernel firefly = [](Var<FilterParam> p) {
+    Kernel firefly = [compact](Var<FilterParam> args) {
+        FilterView p{std::move(args)};
         ocarina::configure_block(16u, 8u);
         Uint idx = dispatch_id(); Int2 pixel = make_int2(dispatch_idx().xy());
         skip_empty_group(p);
-        $if(p.compact != 0u) {
-            $if(as<float>(field2d_view(p.spatial).read_at(idx).y) <= 0.f) { $return(); };
+        if (compact) {
+            $if(p.spatial.read(pixel).depth() <= 0.f) { $return(); };
             Uint n = p.size.x * p.size.y;
             auto packed = p.prev_history.soa_view_var<PackedHistory>();
             // Both lobes use the same eight depth tests. Track indices so
@@ -210,7 +210,7 @@ void Filter::compile_history_clamping(Device &device) {
                 if (x == 0 && y == 0) continue;
                 Int2 pos = pixel + make_int2(x, y);
                 Uint tap = pixel_index(pos, p.size);
-                Bool ok = inside(pos, p.size) && as<float>(field2d_view(p.spatial).read_at(tap).y) > 0.f;
+                Bool ok = inside(pos, p.size) && p.spatial.read(pos).depth() > 0.f;
                 Float2 l = make_float2(luminance(decode_fp16(field2d_view(p.fast_d).read_at(n + tap)).xyz()),
                                        luminance(decode_fp16(field2d_view(p.fast_s).read_at(n + tap)).xyz()));
                 ilo.x = select(ok && l.x < lo.x, tap, ilo.x);
@@ -228,8 +228,8 @@ void Filter::compile_history_clamping(Device &device) {
                 Float3 rgb = decode_fp16(field2d_view(src).read_at(n + best)).xyz();
                 field2d_view(c ? packed.specular : packed.diffuse).write_at(idx, encode_fp16(make_float4(rgb, color.w)));
             }
-            $return();
-        };
+            return;
+        }
         $if(empty_plane(p, idx)) { $return(); };
         auto center = load_geometry(p, idx);
         Var<PersistentHistory> persistent;
@@ -267,6 +267,13 @@ void Filter::compile_history_clamping(Device &device) {
         persistent.length_hit = make_float2(data.meta.x, data.meta.z);
         store_history(p, idx, persistent);
     };
-    firefly_ = device.compile(firefly, "RELAX-AntiFirefly");
+    return device.compile(firefly, "RELAX-AntiFirefly");
+}
+
+void Filter::compile_history_clamping(Device &device) {
+    clamp_ = compile_clamp(device, false);
+    compact_clamp_ = compile_clamp(device, true);
+    firefly_ = compile_firefly(device, false);
+    compact_firefly_ = compile_firefly(device, true);
 }
 }
