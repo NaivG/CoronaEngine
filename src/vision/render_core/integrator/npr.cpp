@@ -16,6 +16,7 @@
 #include "base/mgr/scene.h"
 #include "base/color/spectrum.h"
 #include "base/scattering/material.h"
+#include "base/sensor/primary_jitter.h"
 #include "math/warp.h"
 #include "core/util/switch_profile.h"
 
@@ -135,6 +136,7 @@ private:
     bool shadows_enabled_{true};
     bool outline_enabled_{true};
     bool post_enabled_{true};
+    bool taa_enabled_{true};
     uint max_history_{16};
     // Half-resolution shadow/GI tracing scale. Upsampling is always performed
     // in the full-resolution composite from the half-resolution guides.
@@ -210,7 +212,11 @@ private:
     SP<ScreenBuffer> guide_{make_shared<ScreenBuffer>("NPR guide")};
     SP<ScreenBuffer> ids_{make_shared<ScreenBuffer>("NPR ids")};
     SP<ScreenBuffer> surface_{make_shared<ScreenBuffer>("NPR surface")};
-    SP<ScreenBuffer> history_{make_shared<ScreenBuffer>("NPR history")};
+    // Ping-pong final-color history. Slot 0 also carries the legacy stationary
+    // accumulation when TAA is disabled.
+    std::array<SP<ScreenBuffer>, 2> history_{
+        make_shared<ScreenBuffer>("NPR history 0"),
+        make_shared<ScreenBuffer>("NPR history 1")};
     SP<ScreenBuffer> outline_mask_{make_shared<ScreenBuffer>("NPR outline mask")};
     // Half-resolution lighting buffers (not registered as full-frame screen
     // buffers; resized explicitly by this integrator).
@@ -244,7 +250,7 @@ private:
                 Buffer<float4>, Buffer<float4>, Buffer<float4>, float)> lighting_resolve_shader_;
     Shader<void(GBufferParam, float, uint2, uint2, Buffer<float4>)> composite_shader_;
     Shader<void(GBufferParam, uint2)> outline_mask_shader_;
-    Shader<void(uint, uint2)> outline_shader_;
+    Shader<void(GBufferParam, uint, uint2, Buffer<float4>, Buffer<float4>, float)> outline_shader_;
 
     struct History {
         uint frame{InvalidUI32};
@@ -265,6 +271,20 @@ private:
         uint2 low_res{};
     };
     mutable LightingHistory lighting_history_{};
+
+    struct TaaHistory {
+        uint frame{InvalidUI32};
+        uint length{1};
+        uint64_t projection_revision{};
+        float fov{};
+        uint2 res{};
+        uint parity{0};
+    };
+    mutable TaaHistory taa_history_{};
+
+    [[nodiscard]] bool taa_active() const noexcept {
+        return taa_enabled_ && max_history_ > 1u;
+    }
 
     void update_instance_albedo_table() noexcept {
         const auto &instances = scene().instances();
@@ -420,7 +440,7 @@ private:
         ensure(guide_);
         ensure(ids_);
         ensure(surface_);
-        ensure(history_);
+        for (auto &buffer : history_) ensure(buffer);
         ensure(outline_mask_);
     }
 
@@ -443,6 +463,7 @@ private:
         for (auto &buffer : lighting_ids_history_) resize(buffer);
         history_state_ = {};
         lighting_history_ = {};
+        taa_history_ = {};
         lighting_parity_ = 0;
     }
 
@@ -897,6 +918,7 @@ private:
         const bool has_env_light = has_env_light_;
         const bool gi_enabled = gi_enabled_;
         const bool shadows = shadows_enabled_;
+        const bool taa = taa_active();
         const float gi_strength = gi_strength_;
         const float ambient_strength = ambient_strength_;
         const float albedo_saturation = albedo_saturation_;
@@ -1054,7 +1076,7 @@ private:
                 const Float3 dir = ray->direction();
                 Float3 sky = sky_radiance(dir, true);
                 const Float3 safe_sky = max(sky, make_float3(0.f));
-                history_->write(index, make_float4(safe_sky, 1.f));
+                if (!taa) history_[0]->write(index, make_float4(safe_sky, 1.f));
                 surface_->write(index, make_float4(safe_sky, 1.f));
                 $return();
             };
@@ -1390,13 +1412,16 @@ private:
 
             color += emission;
 
-            // Temporal accumulation while the view is stationary. Weight is
-            // 1/N, matching a running mean of the raw noisy GI estimate.
-            $if(history_weight > 0.f) {
-                const Float3 previous = history_->read(index).xyz();
-                color = previous + (color - previous) * history_weight;
-            };
-            history_->write(index, make_float4(color, 1.f));
+            // Legacy stationary accumulation is only used when TAA is off;
+            // otherwise the outline/post pass resolves final color against the
+            // motion-reprojected ping-pong history.
+            if (!taa) {
+                $if(history_weight > 0.f) {
+                    const Float3 previous = history_[0]->read(index).xyz();
+                    color = previous + (color - previous) * history_weight;
+                };
+                history_[0]->write(index, make_float4(color, 1.f));
+            }
             surface_->write(index, make_float4(color, 1.f));
         };
 
@@ -1539,16 +1564,115 @@ private:
     void compile_outline() noexcept {
         const bool outline = outline_enabled_;
         const bool post = post_enabled_;
+        const bool taa = taa_active();
         const float outline_width = outline_width_;
         const float outline_strength = outline_strength_;
         const float vignette = vignette_;
         const float grain = grain_;
 
-        Kernel kernel = [&](Uint frame_index, Uint2 res) {
+        Kernel kernel = [&](Var<GBufferParam> param, Uint frame_index, Uint2 res,
+                            BufferVar<float4> history_cur, BufferVar<float4> history_prev,
+                            Float history_weight) {
             Env::instance().clear_global_vars();
             const Uint2 pixel = dispatch_idx().xy();
             const Uint index = dispatch_id();
             Float3 color = max(surface_->read(index).xyz(), make_float3(0.f));
+
+            // Fast TAA resolve: one full-resolution pass merged into the
+            // existing outline/post shader. It runs before ink and post grain
+            // so outlines stay analytically anti-aliased and grain is never
+            // accumulated into history.
+            if (taa) {
+                TSensor &camera = scene().sensor();
+                camera->load_data();
+                const Int2 p = make_int2(pixel);
+                const Int2 max_px = make_int2(cast<int>(res.x) - 1, cast<int>(res.y) - 1);
+                const Float4 g_c = guide_->read(index);
+                const Float4 id_c = ids_->read(index);
+                const Bool hit_c = id_c.x > 0.5f;
+                const Float depth = select(hit_c, g_c.w, 1.0e4f);
+
+                // Motion vectors are measured at the jittered primary sample
+                // against the previous (unjittered) camera. Subtract them from
+                // the pixel center, not from the jittered film position.
+                Float2 mv = param.motion_vectors.read(index);
+                const Float2 center = make_float2(pixel) + make_float2(0.5f);
+                $if(!hit_c) {
+                    RayDataVar ray_data = param.rays.read(index);
+                    RayVar ray = ray_data->to_ray();
+                    const Float3 far_point = camera->prev_device_position() + 10000.f * ray->direction();
+                    const Float2 film = center + select(param.camera_jitter != 0u,
+                                                         primary_jitter(frame_index),
+                                                         make_float2(0.f));
+                    const Bool sky_front = camera->prev_linear_depth(far_point) > 0.f;
+                    mv = select(sky_front,
+                                film - camera->prev_raster_coord(far_point).xy(),
+                                make_float2(1.0e6f));
+                };
+                const Float2 prev_px = center - mv;
+                const Bool in_bounds = param.motion_history_valid != 0u &&
+                                       prev_px.x >= 0.f && prev_px.y >= 0.f &&
+                                       prev_px.x <= cast<float>(res.x) &&
+                                       prev_px.y <= cast<float>(res.y);
+
+                // 5-tap cross neighborhood clamp restricted to the same
+                // surface: cel band boundaries on one surface keep their full
+                // range, while silhouette neighbors cannot leak across depth.
+                Float3 lo = color;
+                Float3 hi = color;
+                for (int tap = 0; tap < 4; ++tap) {
+                    const Int2 off = tap == 0 ? make_int2(1, 0)
+                                     : tap == 1 ? make_int2(-1, 0)
+                                     : tap == 2 ? make_int2(0, 1)
+                                                : make_int2(0, -1);
+                    const Int2 q = clamp(p + off, make_int2(0), max_px);
+                    const Uint qi = cast<uint>(q.y) * res.x + cast<uint>(q.x);
+                    const Float4 g_n = guide_->read(qi);
+                    const Float4 id_n = ids_->read(qi);
+                    const Bool hit_n = id_n.x > 0.5f;
+                    const Bool same_depth = abs(g_n.w - depth) <= max(depth, 1e-4f) * 0.05f &&
+                                            abs(id_n.w - id_c.w) < 0.5f;
+                    const Bool same = (hit_c && hit_n && same_depth) || (!hit_c && !hit_n);
+                    const Float3 nc = max(surface_->read(qi).xyz(), make_float3(0.f));
+                    $if(same) {
+                        lo = min(lo, nc);
+                        hi = max(hi, nc);
+                    };
+                };
+
+                $if(history_weight < 1.f && in_bounds) {
+                    const Int2 nearest = clamp(
+                        make_int2(cast<int>(floor(prev_px.x)), cast<int>(floor(prev_px.y))),
+                        make_int2(0), max_px);
+                    const Float4 hist_center = history_prev.read(
+                        cast<uint>(nearest.y) * res.x + cast<uint>(nearest.x));
+                    const Bool depth_ok =
+                        (hit_c && abs(hist_center.w - depth) <= max(depth, 1e-4f) * 0.08f) ||
+                        (!hit_c && hist_center.w > 5.0e3f);
+                    $if(depth_ok) {
+                        const Float2 t = prev_px - make_float2(0.5f);
+                        const Float2 f = floor(t);
+                        const Int2 i0 = make_int2(cast<int>(f.x), cast<int>(f.y));
+                        const Float2 frac = t - f;
+                        auto sample_history = [&](Int2 q) {
+                            const Int2 c = clamp(q, make_int2(0), max_px);
+                            return history_prev.read(
+                                cast<uint>(c.y) * res.x + cast<uint>(c.x)).xyz();
+                        };
+                        const Float3 h00 = sample_history(i0);
+                        const Float3 h10 = sample_history(make_int2(i0.x + 1, i0.y));
+                        const Float3 h01 = sample_history(make_int2(i0.x, i0.y + 1));
+                        const Float3 h11 = sample_history(make_int2(i0.x + 1, i0.y + 1));
+                        const Float3 h0 = h00 + (h10 - h00) * frac.x;
+                        const Float3 h1 = h01 + (h11 - h01) * frac.x;
+                        const Float3 history_color = clamp(h0 + (h1 - h0) * frac.y, lo, hi);
+                        color = history_color + (color - history_color) * history_weight;
+                    };
+                };
+                // Store pre-ink color and linear view depth (alpha) for next
+                // frame's disocclusion check.
+                history_cur.write(index, make_float4(color, depth));
+            }
 
             if (outline && outline_strength > 0.f) {
                 const Float4 id0 = ids_->read(index);
@@ -1638,6 +1762,7 @@ public:
         shadows_enabled_ = desc["shadows"].as_bool(true);
         outline_enabled_ = desc["outline"].as_bool(true);
         post_enabled_ = desc["post"].as_bool(true);
+        taa_enabled_ = desc["taa"].as_bool(true);
         max_history_ = static_cast<uint>(std::clamp(desc["max_history"].as_int(16), 1, 64));
         lighting_scale_ = clamp_setting(desc["lighting_scale"].as_float(0.5f), 0.5f, 0.25f, 1.f);
         gi_filter_radius_ = std::clamp(desc["gi_filter_radius"].as_int(2), 0, 2);
@@ -1713,6 +1838,7 @@ public:
         (void)res;
         history_state_ = {};
         lighting_history_ = {};
+        taa_history_ = {};
         ensure_lighting_buffers();
     }
 
@@ -1720,6 +1846,7 @@ public:
         Integrator::invalidation();
         history_state_ = {};
         lighting_history_ = {};
+        taa_history_ = {};
     }
 
     // The stylized pass evaluates its own shading kernels; the generic path
@@ -1728,7 +1855,7 @@ public:
         return make_float3(0.f);
     }
 
-    [[nodiscard]] bool jitter_primary_samples() const noexcept override { return false; }
+    [[nodiscard]] bool jitter_primary_samples() const noexcept override { return taa_active(); }
     [[nodiscard]] bool has_denoiser() const noexcept override { return false; }
     [[nodiscard]] const char *render_incompatibility() const noexcept override { return nullptr; }
     [[nodiscard]] bool allows_path_tracing_fallback() const noexcept override { return false; }
@@ -1737,6 +1864,7 @@ public:
         ocarina::switch_profile::Scope profile{"NPR.compile", "compile"};
         history_state_ = {};
         lighting_history_ = {};
+        taa_history_ = {};
         key_light_index_ = InvalidUI32;
         TLightSampler &light_sampler = renderer().light_sampler();
         light_sampler->for_each([&](TLight light, uint index) {
@@ -1752,9 +1880,9 @@ public:
         has_env_light_ = env_light != nullptr && !env_light->match(LightType::DeltaDirection);
         update_instance_albedo_table();
         update_instance_npr_table();
-        OC_INFO_FORMAT("NPR compile: gi_rays={}, ao_rays={}, shadows={}, outline={}, history={}, lighting_scale={}, filter_radius={}, gi_clamp={}, key_light={}, env={}",
+        OC_INFO_FORMAT("NPR compile: gi_rays={}, ao_rays={}, shadows={}, outline={}, taa={}, history={}, lighting_scale={}, filter_radius={}, gi_clamp={}, key_light={}, env={}",
                        gi_enabled_ ? gi_rays_ : 0, ao_enabled_ ? ao_rays_ : 0, shadows_enabled_, outline_enabled_,
-                       max_history_, lighting_scale_, gi_filter_radius_, gi_clamp_,
+                       taa_active(), max_history_, lighting_scale_, gi_filter_radius_, gi_clamp_,
                        has_directional_key_ ? key_light_index_ : InvalidUI32, has_env_light_);
         compile_guide();
         compile_lighting();
@@ -1787,7 +1915,33 @@ public:
         const float lighting_blend = 1.f / static_cast<float>(lighting_length);
         lighting_history_ = {frame_index_, lighting_length, camera->external_projection_revision(),
                              camera->fov_y(), res, low_res};
-        const float history_weight = update_history_weight();
+
+        const bool taa = taa_active();
+        uint taa_cur_slot = 0u;
+        uint taa_prev_slot = 0u;
+        float taa_weight = 1.f;
+        if (taa) {
+            // Dynamic transforms/skinning update visibility_revision every
+            // frame; their motion is handled by the motion-vector buffer, so
+            // only topology/projection changes invalidate TAA history here.
+            const bool taa_history_valid =
+                param.motion_history_valid != 0u &&
+                taa_history_.frame != InvalidUI32 &&
+                taa_history_.frame + 1u == frame_index_ &&
+                taa_history_.projection_revision == camera->external_projection_revision() &&
+                taa_history_.fov == camera->fov_y() &&
+                all(taa_history_.res == res);
+            taa_prev_slot = taa_history_.parity;
+            taa_cur_slot = taa_history_valid ? (taa_prev_slot ^ 1u) : 0u;
+            const uint taa_length = taa_history_valid
+                                        ? std::min(taa_history_.length + 1u, max_history_)
+                                        : 1u;
+            taa_weight = 1.f / static_cast<float>(taa_length);
+            taa_history_ = {frame_index_, taa_length,
+                            camera->external_projection_revision(), camera->fov_y(), res,
+                            taa_cur_slot};
+        }
+        const float history_weight = taa ? 0.f : update_history_weight();
         const uint slot = lighting_parity_ & 1u;
         const uint previous_slot = slot ^ 1u;
 
@@ -1816,7 +1970,11 @@ public:
         if (outline_enabled_) {
             submit(outline_mask_shader_(param, res).dispatch(res), &IntegratorStageProfile::postprocess_ms);
         }
-        submit(outline_shader_(frame_index_, res).dispatch(res), &IntegratorStageProfile::postprocess_ms);
+        submit(outline_shader_(param, frame_index_, res,
+                               history_[taa_cur_slot]->view(),
+                               history_[taa_prev_slot]->view(),
+                               taa_weight).dispatch(res),
+               &IntegratorStageProfile::postprocess_ms);
         // Shared tone mapping / gamma presentation.
         submit(frame_buffer().render_final(frame_index_), &IntegratorStageProfile::render_final_ms);
         increase_frame_index();

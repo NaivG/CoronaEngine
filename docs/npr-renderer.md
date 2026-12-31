@@ -38,9 +38,10 @@ ce.api.set_vision_render_mode("npr")
 2. **Guide pass（全分辨率）**：计算平滑法线、线性深度、实例与材质域信息，供色带抗锯齿、rim、描边与照明复用。
 3. **Lighting pass（半分辨率）**：默认 `lighting_scale=0.5`，追踪短程余弦半球 GI（默认 1 根）与 AO（默认 2 根）；低分辨率足迹按帧在 2×2 对角线间交替采样。
 4. **Lighting resolve（半分辨率）**：深度/法线双边空间滤波与基于运动向量的时域重投影，使用双缓冲历史。
-5. **Composite（全分辨率）**：主材质与自发光评估、全分辨率主方向光阴影、GI/AO 上采样、半兰伯特三阶色带、AO 阈值偏移、材质感知高光/环境反射、方向性屏幕空间 rim、雾与静止视图时间累积。
+5. **Composite（全分辨率）**：主材质与自发光评估、全分辨率主方向光阴影、GI/AO 上采样、半兰伯特三阶色带、AO 阈值偏移、材质感知高光/环境反射、方向性屏幕空间 rim、雾；关闭 TAA 时保留静止视图时间累积。
 6. **Outline mask（全分辨率）**：法线二阶 crease 度量与世界空间 silhouette 距离度量。
-7. **Outline & post（全分辨率）**：连续边缘覆盖率 2×2 子像素抗锯齿、按实例控制描边色与宽度、暗角与颗粒；最后复用 `FrameBuffer::render_final` 完成曝光、tone mapping 与 gamma。
+7. **Fast TAA resolve（全分辨率）**：开启 `taa` 时启用 2×2 主射线 jitter，在 outline/post pass 开头复用现有 motion vector 重投影 ping-pong 历史；采用同表面 5-tap 十字邻域 AABB 裁剪、双线性历史采样与基于历史 alpha 线性深度的遮挡拒绝。resolve 位于描边 ink 与颗粒之前，描边保持逐帧 2×2 覆盖率 AA，颗粒不进入历史。
+8. **Outline & post（全分辨率）**：连续边缘覆盖率 2×2 子像素抗锯齿、按实例控制描边色与宽度、暗角与颗粒；最后复用 `FrameBuffer::render_final` 完成曝光、tone mapping 与 gamma。
 
 所有求交通过 `Vision::Geometry` 完成，因此同时支持硬件 RayQuery 与 Horizon 的 SDF 软件求交回退。
 
@@ -73,7 +74,8 @@ ce.api.set_vision_render_mode("npr")
 | `rim_strength` (`0.30`), `rim_max_width` (`4.0`), `rim_threshold` (`0.02`), `rim_fade` (`0.10`) | 方向性屏幕空间 rim 参数 |
 | `sky_gradient_mix`, `sky_top`, `sky_horizon`, `sky_ground`, `sun_glow` | 风格化天空与环境光表现 |
 | `vignette` (`0.16`), `grain` (`0.012`) | 暗角与乘性颗粒 |
-| `max_history` (`16`) | 时间累积最大长度（1 = 关闭） |
+| `taa` (`true`) | Fast TAA 开关（需 `max_history > 1`；关闭时退回静止视图累积） |
+| `max_history` (`16`) | 时间累积最大长度（1 = 关闭；同时控制 Fast TAA 历史长度） |
 | `fog_density` (`0`), `emission_strength` (`1`), `emission_exposure` (`1`) | 距离雾与自发光 |
 
 ## 每实例自动分类
@@ -91,7 +93,8 @@ corona_vision_npr_tests.exe --self-test
 ## 已知限制
 
 - 直射光仅取第一个方向光作为 key light；其余方向光/面光源不参与 NPR 的色带与环境估计。
-- 全分辨率合成颜色仅在相机与场景静止时做时间累积，暂无最终颜色的 TAA。
+- Fast TAA 使用 4 相位 2×2 jitter 与 5-tap 十字邻域裁剪，历史仅保存颜色与深度；极端运动下仍可能出现轻微拖影。
+- TAA 在描边 ink 之前 resolve，描边本身依赖逐帧 2×2 覆盖率 AA，不进入历史帧。
 - 描边为屏幕空间 crease/silhouette 覆盖率方案，不含倒壳与贴图内线。
 - GI 二次命中使用实例材质的平均 `color`，不处理折射与 alpha 透明。
 - 域分类为基于名称的启发式规则，尚无每实例显式覆盖接口。
