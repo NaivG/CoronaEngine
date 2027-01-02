@@ -11,7 +11,7 @@ from build_tools import export_game
 
 
 def make_project(root: Path, *, with_ui: bool = True) -> Path:
-    sys.path.insert(0, str(export_game.EMBEDDED_PYTHON))
+    export_game._ensure_embedded_python()
     from archive.project_v2 import write_project
 
     project = root / "project"
@@ -52,7 +52,8 @@ def make_runtime(
         "CabbageEditor/host/bootstrap.py",
         "CabbageEditor/host/ui_rpc.py",
         "CabbageEditor/blueprint_codegen.py",
-        "CabbageEditor/blueprint_nodes.json",
+        "CabbageEditor/blueprint_catalog.py",
+        "CabbageEditor/interface_registry.py",
         f"plugins/python/{plugin}",
         site,
         "web/index.html",
@@ -205,12 +206,28 @@ def test_runtime_requires_ui_rpc(tmp_path):
         export_game.validate_runtime(runtime)
 
 
+def test_export_scripts_follow_the_local_plugin_manifest(tmp_path, monkeypatch):
+    monkeypatch.setattr(export_game, "ROOT", tmp_path)
+    plugin = tmp_path / "plugins/custom"
+    scripts = plugin / "tools"
+    scripts.mkdir(parents=True)
+    manifest = plugin / "plugin.json"
+    manifest.write_text(json.dumps({"export_scripts": "tools",
+                                    "player": {"project": export_game.PROJECT_SCHEMA}}))
+    assert export_game._project_scripts() == scripts
+    manifest.write_text(json.dumps({"export_scripts": "../custom/tools",
+                                    "player": {"project": export_game.PROJECT_SCHEMA}}))
+    with pytest.raises(export_game.ExportError):
+        export_game._project_scripts()
+
+
 def test_packaged_game_can_import_without_editor_tree(tmp_path):
     import shutil
     import subprocess
 
-    source = export_game.EMBEDDED_PYTHON
-    manifest = source.parent / "build_tools/packaging/player/python-files.txt"
+    source = export_game._project_scripts()
+    assert source == Path(__file__).resolve().parents[2] / "plugins/python/scripts"
+    manifest = source.parent / "player-files.txt"
     for entry in manifest.read_text(encoding="utf-8").splitlines():
         if not entry or entry.startswith("#"):
             continue
@@ -219,7 +236,31 @@ def test_packaged_game_can_import_without_editor_tree(tmp_path):
             target = tmp_path / path.relative_to(source)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
-    check = "import sys; sys.path.insert(0, sys.argv[1]); import game_runtime, host.ui_rpc"
+    player = json.loads((source.parent / "plugin.json").read_text(encoding="utf-8"))["player"]
+    for required in player["required_files"]:
+        assert (tmp_path / Path(required).relative_to("CabbageEditor")).is_file()
+    for excluded in ("editor", "ui", "mcp_server", "blueprint/service.py", "host/mcp.py", "tests"):
+        assert not (tmp_path / excluded).exists()
+    check = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from game.runtime import GameRuntime
+from host import ui_rpc
+from blueprint import runtime
+# Existing generated scripts use this public module name.
+import blueprint_runtime
+assert blueprint_runtime.BlueprintRuntime is runtime.BlueprintRuntime
+assert blueprint_runtime.vector_value is runtime.vector_value
+assert blueprint_runtime.clip_value is runtime.clip_value
+# Restart closes a live project without ever loading editor lease services.
+from types import SimpleNamespace
+from shared import project_service
+closed = []
+project_service._project = {"world": SimpleNamespace(destroy=lambda: closed.append(True))}
+project_service.close_project()
+assert closed == [True] and project_service._project is None
+assert "editor" not in sys.modules
+"""
     subprocess.run([sys.executable, "-I", "-B", "-c", check, str(tmp_path)], check=True)
 
 
@@ -325,3 +366,83 @@ def test_prepare_runtime_restores_relative_symlinks_from_zip(tmp_path):
     finally:
         if cleanup is not None:
             cleanup.cleanup()
+
+
+def test_runtime_uses_packaged_plugin_declarations(tmp_path):
+    root = make_runtime(tmp_path)
+    manifest = root / "runtime-manifest.json"
+    data = json.loads(manifest.read_text())
+    data["plugins"] = []
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(export_game.ExportError, match="corona.project"):
+        export_game.validate_runtime(root)
+    # A new provider can supply the project format with different filenames.
+    (root / "CabbageEditor/main.py").unlink()
+    module = root / "plugins/custom/runner.dll"
+    module.parent.mkdir()
+    module.touch()
+    player = {"project": export_game.PROJECT_SCHEMA, "required_files": ["plugins/custom/config.ini"]}
+    data["plugins"] = [{"name": "custom", "module": "plugins/custom/runner.dll", "player": player}]
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(export_game.ExportError, match="config.ini"):
+        export_game.validate_runtime(root)
+    (module.parent / "config.ini").touch()
+    (root / "CoronaEngine.json").write_text(json.dumps({
+        "plugins": [{"name": "custom", "path": "plugins/custom/runner.dll"}]}))
+    assert export_game.validate_runtime(root)["plugins"] == data["plugins"]
+    module.unlink()
+    with pytest.raises(export_game.ExportError, match="runner.dll"):
+        export_game.validate_runtime(root)
+    for invalid in ("../outside", "/file", "C:/outside", 0):
+        player["required_files"] = [invalid]
+        manifest.write_text(json.dumps(data))
+        with pytest.raises(export_game.ExportError, match="路径"):
+            export_game.validate_runtime(root)
+
+
+def test_runtime_checks_effective_plugin_config_before_export(tmp_path):
+    root = make_runtime(tmp_path)
+    project = make_project(tmp_path)
+    manifest = root / "runtime-manifest.json"
+    data = json.loads(manifest.read_text())
+    module = next((root / "plugins/python").glob("corona_python_plugin.*"))
+    script = {"name": "python", "path": module.relative_to(root).with_suffix("").as_posix()}
+    data["plugins"] = [{"name": "python", "module": module.relative_to(root).as_posix(),
+                        "player": {"project": export_game.PROJECT_SCHEMA}}]
+    config = root / "CoronaEngine.json"
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(export_game.ExportError, match="CoronaEngine.json"):
+        export_game.validate_runtime(root)
+    for invalid in ({"plugin": []}, {"display": {"width": 0}},
+                    {"profiling": {"switch_profile": "false"}}):
+        config.write_text(json.dumps({"plugins": [script], **invalid}))
+        with pytest.raises(export_game.ExportError, match="CoronaEngine.json"):
+            export_game.validate_runtime(root)
+    for entries in ([], [dict(script, enabled=False)], [dict(script, dependencies=["missing"])],
+                    [dict(script, dependencies=["python"])], [dict(script, path="wrong")],
+                    [dict(script, enabled="false")], [script, script],
+                    [script, {"name": "missing", "path": "absent"}]):
+        config.write_text(json.dumps({"plugins": entries}))
+        with pytest.raises(export_game.ExportError, match="CoronaEngine.json"):
+            export_game.export_game(project, root, tmp_path / "bad", version="1.0", make_zip=False)
+        assert not (tmp_path / "bad").exists()
+
+    # Missing optional branches must not invalidate an independent provider.
+    config.write_text(json.dumps({"plugins": [script, {"name": "extra", "path": "absent",
+                                                        "required": False}]}))
+    assert export_game.validate_runtime(root) == data
+    for name in ("clock", "base"):
+        path = root / f"plugins/{name}/{name}{module.suffix}"
+        path.parent.mkdir()
+        path.touch()
+        data["plugins"].append({"name": name, "module": path.relative_to(root).as_posix()})
+    manifest.write_text(json.dumps(data))
+    entries = [dict(script, dependencies=["clock"]),
+               {"name": "clock", "path": "plugins/clock/clock", "dependencies": ["base"]},
+               {"name": "base", "path": "plugins/base/base"}]
+    config.write_text(json.dumps({"plugins": entries}))
+    assert export_game.validate_runtime(root) == data
+    entries[-1]["enabled"] = False
+    config.write_text(json.dumps({"plugins": entries}))
+    with pytest.raises(export_game.ExportError, match="base"):
+        export_game.validate_runtime(root)

@@ -5,15 +5,16 @@ The fixture is no longer hand-written: these tests compile a sample graph with
 runtime must satisfy the same contract (four handler keys, a line map that points at
 real statements, generators resumed once per frame, variables surviving calls).
 """
-import sys
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "embedded_python"))
+from blueprint import codegen as blueprint_codegen  # noqa: E402
+import blueprint_sdk  # noqa: E402
 
-import blueprint_codegen  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def reflected_sdk(monkeypatch):
+    blueprint_sdk.install(monkeypatch)
 
 
 def _node(node_type, node_id, fields=None):

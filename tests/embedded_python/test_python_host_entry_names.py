@@ -3,21 +3,17 @@
 C++ resolves exactly two names on `main` (`run`, `loop`) and never probes for hooks; the loop
 asks the native module for exactly one thing (`should_stop`). Both halves are pinned here.
 """
-from pathlib import Path
 import re
 
-ROOT = Path(__file__).resolve().parents[2]
-BINDINGS = [
-    ROOT / "src/host/script/python/host_support_bindings.cpp",
-]
+from script_paths import ROOT, SCRIPTS
 
 
-def test_the_loop_entry_is_bound():
-    text = "\n".join(path.read_text(encoding="utf-8-sig") for path in BINDINGS if path.exists())
-    assert re.search(r'm\.def\(\s*"should_stop"', text), "should_stop is not bound"
+def test_stop_flag_is_part_of_the_injected_context():
+    source = (SCRIPTS / "host/native.py").read_text(encoding="utf-8-sig")
+    assert "_context" in source and "should_stop" in source
 
 
-API = ROOT / "src/host/script/python/python_api.cpp"
+API = ROOT / "plugins/python/src/python/python_api.cpp"
 GETATTR = re.compile(r'getattr\((?:\w+|\w+\.\w+),\s*"(\w+)"\)')
 INITIALIZE_INTERPRETER = "bool PythonAPI::initializeInterpreter()"
 
@@ -59,8 +55,8 @@ def test_python_api_never_probes_hooks_with_hasattr():
 
 
 def test_bootstrap_exports_both_entries():
-    source = (ROOT / "embedded_python/host/bootstrap.py").read_text(encoding="utf-8-sig")
+    source = (SCRIPTS / "host/bootstrap.py").read_text(encoding="utf-8-sig")
     for name in ("def run(", "def loop("):
         assert name in source, f"host/bootstrap.py no longer defines {name}"
-    module = (ROOT / "embedded_python/main.py").read_text(encoding="utf-8-sig")
+    module = (SCRIPTS / "main.py").read_text(encoding="utf-8-sig")
     assert "loop" in module, "main.py does not re-export loop"

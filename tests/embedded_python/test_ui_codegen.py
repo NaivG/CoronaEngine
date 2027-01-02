@@ -4,14 +4,10 @@ The generator owns the only game-facing HTML; the tests pin its shape, escaping,
 preview-only additions, and the validation paths the editor relies on.
 """
 import math
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "embedded_python"))
-
-import ui_codegen  # noqa: E402
+from ui import codegen as ui_codegen  # noqa: E402
 
 
 def _document():

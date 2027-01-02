@@ -141,10 +141,9 @@ def test_the_owner_files_still_exist():
 
 def test_structural_commands_are_applied_before_scene_commands_in_the_tick_boundary():
     # Scene membership commands must see the entities created in the same tick.
-    for runtime in ("engine.cpp", "scene_runtime.cpp"):
-        entry = read(ROOT / "src" / "core" / runtime)
-        assert "set_tick_boundary_hook(&Corona::run_tick_boundary_work)" in entry
-        assert "config.publish_tick = &Corona::publish_tick_snapshots" in entry
+    entry = read(ROOT / "src" / "core" / "engine.cpp")
+    assert "set_tick_boundary_hook(&Corona::run_tick_boundary_work)" in entry
+    assert "config.publish_tick = &Corona::publish_tick_snapshots" in entry
     text = read(ROOT / "src" / "core" / "runtime_support.cpp")
     structural = text.find("apply_pending_structural_commands()")
     scene = text.find("apply_pending_scene_commands()")
@@ -234,16 +233,16 @@ def test_a_stuck_dag_does_not_multiply_the_wait_per_entity():
 
 def test_the_deferred_destroy_queue_is_not_the_capacity_capped_fifo():
     # Task 1c review item 1: a fire-and-forget teardown of a large scene (~8 destroys per
-    # actor) must not hit CommandBuffer's 4096 cap - rejected destroys would orphan live
+    # actor) must not hit the bounded queue's 4096 cap - rejected destroys would orphan live
     # entities (and their GPU resources) on a perfectly healthy DAG.
     channel = read(ROOT / "src" / "ecs" / "structural_commands.h")
-    assert "std::deque<DeferredDestroy>" in channel
-    assert "destroy_queue_.push_back(" in channel
+    assert "Dispatch::Inbox<DeferredDestroy>" in channel
+    assert "destroy_queue_.post(" in channel
     assert "enqueue_deferred_destroy" in channel
     assert "pending_destroy_count" in channel
     destroy = channel.split("submit_structural_command_without_waiting")[1].split(
         "request_destroy_entity(EntityId handle")[0]
-    assert "commands().push(" not in destroy, (
+    assert "commands().push(" not in destroy and "Dispatch::post(" not in destroy, (
         "deferred destroys must not go through the capacity-capped shared Fifo")
     assert "destroy_queue_.size() >=" not in channel, (
         "the deferred destroy queue must not reject because of a fixed capacity")
@@ -291,10 +290,14 @@ def test_network_serialisation_runs_on_the_owner_side_of_the_tick_boundary():
     #    the back), so "drop oldest" cannot evict a just-refreshed key;
     #  - the full-sync target list is deduped/capped (one request cannot amplify).
     assert "kMaxQueuedRemoteWrites = 4096" in owner
-    assert "std::list<RemoteStateWrite>" in owner
-    assert "writes_.erase(existing->second)" in owner and "std::prev(writes_.end())" in owner
+    assert "Dispatch::Queue<RemoteStateWrite, WriteKey, Dispatch::CoalescePolicy::LatestWins>" in owner
+    assert "writes_{kMaxQueuedRemoteWrites}" in owner and "writes_.upsert(" in owner
+    queue = read(ROOT / "src" / "concurrency" / "dispatch" / "queue.h")
+    assert "ordered_.splice(ordered_.end(), ordered_, node)" in queue
+    assert "ordered_.pop_front()" in queue
     assert "kMaxPendingFullSyncs" in network and "queue_full_sync(" in network
-    assert "std::erase(pending_full_syncs, peer_id)" in network
+    assert "pending_full_syncs.discard(" in network and "id == peer_id" in network
+    assert "pending_full_syncs.size() > kMaxPendingFullSyncs" in network
 
     # The wire codec is shared by both threads and must stay pure values: no registry.
     codec = read(ROOT / "src" / "systems" / "network" / "sync_codec.h")

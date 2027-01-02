@@ -22,7 +22,8 @@ void check(bool condition, const char* what, int line) {
 
 class FakeSystem final : public Corona::Kernel::ISystem {
    public:
-    std::string_view get_name() const override { return "Fake"; }
+    std::string_view name = "Fake";
+    std::string_view get_name() const override { return name; }
     int get_priority() const override { return 0; }
 
     bool initialize(Corona::Kernel::ISystemContext*) override {
@@ -59,8 +60,12 @@ int main(int argc, char** argv) {
     clear_engine_system_providers();
 
     if (argc == 2 && std::string_view(argv[1]) == "--display-only") {
+        CHECK(engine_systems_valid(kEngineSystemsScene));
+        CHECK(engine_systems_valid(kEngineSystemMechanics | kEngineSystemAcoustics));
+        CHECK(!engine_systems_valid(kEngineSystemAcoustics));
+        CHECK(!engine_systems_valid(kEngineSystemMechanics | kEngineSystemOptics));
         CHECK(engine_systems_valid(kEngineSystemDisplay));
-        CHECK(engine_systems_valid(kEngineSystemDisplay | kEngineSystemHtml));
+        CHECK(engine_systems_valid(kEngineSystemDisplay | kEngineSystemPresentation));
         CHECK(engine_systems_valid(kEngineSystemDisplay | kEngineSystemUi));
         CHECK(!engine_systems_valid(kEngineSystemDisplay | kEngineSystemOptics));
         CHECK(!engine_systems_valid(kEngineSystemDisplay | kEngineSystemGeometry));
@@ -101,7 +106,11 @@ int main(int argc, char** argv) {
         .bit = kEngineSystemUi, .name = "FakeUi", .create = factory, .pump = ui_pump}));
 
     EngineRuntime runtime;
-    EngineOptions options{.systems = kEngineSystemUi, .tick_rate = 120};
+    auto extension = std::make_shared<FakeSystem>();
+    extension->name = "demo.frame";
+    CHECK(register_engine_system_provider(EngineSystemProvider{
+        .bit = kEngineSystemExtension, .name = "demo.frame", .create = [extension] { return extension; }}));
+    EngineOptions options{.systems = kEngineSystemUi | kEngineSystemExtension, .tick_rate = 120};
     CHECK(runtime.initialize(options));
     CHECK(!register_engine_system_provider(EngineSystemProvider{
         .bit = kEngineSystemScript, .name = "Late", .create = factory}));
@@ -109,13 +118,16 @@ int main(int argc, char** argv) {
     CHECK(runtime.pump_ui());
     CHECK(fake->updates == 1);
     CHECK(fake->initialized);
+    CHECK(extension->initialized && extension->state == Kernel::SystemState::running);
 
     running = false;
     CHECK(runtime.pump_ui());
     CHECK(runtime.exit_requested());
 
     runtime.shutdown();
+    CHECK(!runtime.is_running() && !runtime.is_initialized());
     CHECK(stopped == 1);
+    CHECK(!extension->initialized);
 
     clear_engine_system_providers();
     CHECK(register_engine_system_provider(

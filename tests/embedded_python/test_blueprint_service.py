@@ -5,18 +5,14 @@ blueprint service reads, so the fixture installs one instead of building a scene
 """
 import json
 import hashlib
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "embedded_python"))
-
-import blueprint_service  # noqa: E402
-import project_service  # noqa: E402
-import signals  # noqa: E402
+from blueprint import service as blueprint_service  # noqa: E402
+from shared import project_service  # noqa: E402
+from shared import signals  # noqa: E402
 from archive.project import create_project  # noqa: E402
-from errors import BridgeError  # noqa: E402
+from shared.errors import BridgeError  # noqa: E402
 
 
 @pytest.fixture

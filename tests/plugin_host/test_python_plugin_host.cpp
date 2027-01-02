@@ -2,6 +2,7 @@
 // PATH before loading so Windows must resolve python313.dll from the plugin
 // directory, and imports native extension modules such as _ssl/_ctypes to
 // verify that their support DLLs are found inside python-runtime/DLLs.
+#include <abi/services/script.h>
 #include <host/plugin_host/plugin_host.h>
 #include <host/startup_config.h>
 
@@ -63,9 +64,39 @@ bool resolve_python_api(PythonApi& api) {
            api.print_error != nullptr;
 }
 
+// The loader intentionally retains modules after shutdown. Probe only the
+// plugin registration handshake here, without restarting the interpreter.
+void check_legacy_host() {
+    const auto module = GetModuleHandleW(std::filesystem::path(CORONA_TEST_PYTHON_PLUGIN).c_str());
+    auto entry = module ? reinterpret_cast<plugin_entry_fn>(GetProcAddress(module, "plugin_entry")) : nullptr;
+    check(entry != nullptr, "retained Python entry");
+    if (!entry) return;
+
+    plugin_desc desc{};
+    check(entry(ABI_VERSION - 1, &desc, sizeof(desc)) == ABI_UNSUPPORTED, "reject unsupported host ABI");
+    check(entry(ABI_VERSION, &desc, sizeof(desc)) == ABI_OK, "Python descriptor for v7");
+    if (!desc.initialize || !desc.shutdown) return;
+    Corona::Host::PluginContext context("legacy_host");
+    auto legacy = *context.api();
+    legacy.header.size = offsetof(plugin_host_api, register_service);
+    legacy.register_service = nullptr;
+    legacy.get_service = nullptr;
+    legacy.plugin_version = nullptr;
+    legacy.report_failure = nullptr;
+    --legacy.header.size;
+    check(desc.initialize(desc.state, &legacy, context.token(), context.environment()) != ABI_OK,
+          "truncated mandatory host table is rejected");
+    ++legacy.header.size;
+    const auto status = desc.initialize(desc.state, &legacy, context.token(), context.environment());
+    check(status == ABI_OK && Corona::has_engine_system_provider(SYSTEM_SCRIPT),
+          "new Python plugin registers against the original v7 host prefix");
+    if (status == ABI_OK)
+        check(desc.shutdown(desc.state, &legacy, context.token()) == ABI_OK, "legacy host handshake shutdown");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace Corona;
 
     // Remove the build machine's Python directory from the loader search path.
@@ -76,7 +107,11 @@ int main() {
     auto ping = Tests::register_ping(Reflection::runtime_registry());
     check(ping.ok(), "register host ping");
 
+    const bool stop_before_update = argc == 2 && std::string_view(argv[1]) == "--stop-before-update";
+    const corona_script_command command{"python", nullptr, "pass", nullptr, nullptr};
     Host::PluginHost host;
+    if (stop_before_update &&
+        !host.provide_service(CORONA_SCRIPT_COMMAND_SERVICE, 1, &command, sizeof(command))) return 1;
     std::string error;
     Startup::PluginConfig config;
     config.name = "python";
@@ -97,6 +132,31 @@ int main() {
     if (system == nullptr) {
         host.shutdown();
         return 1;
+    }
+
+    if (stop_before_update) {
+        // Keep the entry module isolated from editor and RPC code. Drop the
+        // module reference so only the native owner keeps the loop alive.
+        PythonApi python;
+        if (!system->initialize(nullptr) || !resolve_python_api(python)) return 1;
+        auto run = [&](const char* code) {
+            const int gil = python.ensure();
+            const int result = python.run_string(code, nullptr);
+            python.release(gil);
+            return result == 0;
+        };
+        check(run("import main, weakref, gc\n"
+                  "pending = weakref.ref(main.loop)\n"
+                  "del main.loop\n"
+                  "gc.collect()\n"
+                  "assert pending() is not None\n"), "plugin holds pending loop");
+        system->stop();
+        system->shutdown();
+        check(run("gc.collect()\nassert pending() is None\n"),
+              "shutdown releases loop even when update never ran");
+        system.reset();
+        host.shutdown();
+        return g_failures ? 1 : 0;
     }
 
     bool initialized = false;
@@ -153,6 +213,7 @@ int main() {
     host.shutdown();
     clear_engine_system_providers();
     ping.reset();
+    check_legacy_host();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

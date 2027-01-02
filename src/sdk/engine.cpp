@@ -1,3 +1,4 @@
+#include <concurrency/dispatch.h>
 #include <CoronaEngine.h>
 
 #include <ecs/structural_commands.h>
@@ -6,7 +7,6 @@
 #include <core/runtime_support.h>
 #include <core/engine.h>
 #include <core/engine_extensions.h>
-#include <core/scene_runtime.h>
 #include "scene_state.h"
 #include "scene_events.h"
 #include <kernel/event/subscribers.h>
@@ -62,7 +62,8 @@ std::uint32_t to_runtime_systems(std::uint32_t systems) {
     if ((systems & kSystemScript) != 0) runtime |= Corona::kEngineSystemScript;
     if ((systems & kSystemNetwork) != 0) runtime |= Corona::kEngineSystemNetwork;
     if ((systems & kSystemUi) != 0) runtime |= Corona::kEngineSystemUi;
-    if ((systems & kSystemHtml) != 0) runtime |= Corona::kEngineSystemHtml;
+    if ((systems & kSystemPresentation) != 0) runtime |= Corona::kEngineSystemPresentation;
+    if ((systems & kSystemExtension) != 0) runtime |= Corona::kEngineSystemExtension;
     return runtime;
 }
 
@@ -73,18 +74,12 @@ SceneSubscription subscribe_scene(Scene scene, SceneListener listener) {
     if (!listener || !scene) return {};
     const auto cursor = scene.changes_since(0).sequence;
     if (!scene) return {};
-    return scene_subscribers.subscribe(Subscriber{std::move(scene), std::move(listener), cursor});
+    return Dispatch::subscribe(scene_subscribers, Subscriber{std::move(scene), std::move(listener), cursor});
 }
 
 struct Engine::Impl {
-#ifdef CORONA_SDK_SCENE_RUNTIME
-    // SHARED SDK：场景专用装配，避免把 UI / Script / CEF / Python 拖进 DLL。
-    std::unique_ptr<Corona::SceneRuntime> owned;
-    Corona::SceneRuntime* runtime = nullptr;
-#else
     std::unique_ptr<Corona::EngineRuntime> owned;
     Corona::EngineRuntime* runtime = nullptr;
-#endif
     std::uint32_t systems = 0;
     bool started_once = false;  ///< a runtime has been assembled and then torn down
     /// Guards `scenes`; a Scene's own state is guarded by Scene::Impl::mutex.
@@ -130,12 +125,14 @@ Status Engine::initialize(const EngineDesc& desc) {
 #ifdef CORONA_SDK_SCENE_RUNTIME
     // 场景专用装配只认识场景系统：其它开关直接拒绝，而不是装配出半个运行时。
     if ((desc.systems & ~Corona::Sdk::kSystemsScene) != 0) return Status::InvalidArgument;
-    impl_->owned = std::make_unique<Corona::SceneRuntime>();
+    impl_->owned = std::make_unique<Corona::EngineRuntime>(Corona::EngineRuntime::SceneOnly{});
 #else
-    if (((desc.systems & kSystemScript) != 0 &&
+    if (((desc.systems & kSystemExtension) != 0 &&
+         !Corona::has_engine_system_provider(Corona::kEngineSystemExtension)) ||
+        ((desc.systems & kSystemScript) != 0 &&
          !Corona::has_engine_system_provider(Corona::kEngineSystemScript)) ||
-        ((desc.systems & kSystemHtml) != 0 &&
-         !Corona::has_engine_system_provider(Corona::kEngineSystemHtml)) ||
+        ((desc.systems & kSystemPresentation) != 0 &&
+         !Corona::has_engine_system_provider(Corona::kEngineSystemPresentation)) ||
         ((desc.systems & kSystemUi) != 0 &&
          !Corona::has_engine_system_provider(Corona::kEngineSystemUi))) {
         return Status::Unsupported;

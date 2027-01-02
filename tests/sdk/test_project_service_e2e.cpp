@@ -1,13 +1,13 @@
 // Project service -> reflected objects -> SDK -> archive round trip.
 
 #include <CoronaEngine.h>
-#include <host/editor_reflection.h>
+#include <reflection/host/editor_reflection.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <host/plugin_host/plugin_host.h>
-#include <reflection/registration.h>
-#include <services/reflection/reflection.h>
-#include <host/script/plugin_runtime.h>
+#include <reflection/scene/registration.h>
+#include <reflection/core/reflection.h>
+#include <plugin_runtime.h>
 
 #include <Python.h>
 
@@ -80,7 +80,7 @@ bool audit_bindings(const nlohmann::json& editor) {
     }
     // Quote the JSON payloads as strings before embedding them in Python source.
     return run_python("import runpy\n"
-                      "audit = runpy.run_path(r'" CORONA_TEST_EMBEDDED_PYTHON "/../tests/sdk/audit_bindings.py')['audit']\n"
+                      "audit = runpy.run_path(r'" CORONA_TEST_BINDING_AUDIT "')['audit']\n"
                       "audit(json.loads(" + Json(table.dump()).dump() + "), json.loads(" + Json(editor.dump()).dump() + "))");
 }
 
@@ -140,8 +140,8 @@ state = {
 }
 scene_path.write_text(json.dumps(state), encoding="utf-8")
 
-import project_service
-import signals
+from shared import project_service
+from shared import signals
 
 def dispatch(name, payload):
     return signals.dispatch(name, payload)

@@ -10,7 +10,7 @@
 
 namespace Corona {
 
-// Runtime system bits. Host modules can opt in to HTML independently of the native UI.
+// Runtime system bits. Host modules can opt in to presentation independently of the native UI.
 inline constexpr std::uint32_t kEngineSystemGeometry = 1u << 0;
 inline constexpr std::uint32_t kEngineSystemMechanics = 1u << 1;
 inline constexpr std::uint32_t kEngineSystemOptics = 1u << 2;
@@ -19,7 +19,8 @@ inline constexpr std::uint32_t kEngineSystemAcoustics = 1u << 4;
 inline constexpr std::uint32_t kEngineSystemScript = 1u << 5;
 inline constexpr std::uint32_t kEngineSystemNetwork = 1u << 6;
 inline constexpr std::uint32_t kEngineSystemUi = 1u << 7;
-inline constexpr std::uint32_t kEngineSystemHtml = 1u << 8;
+inline constexpr std::uint32_t kEngineSystemPresentation = 1u << 8;
+inline constexpr std::uint32_t kEngineSystemExtension = 1u << 9;
 
 /// The scene stack: everything the SDK needs to hold scene data and simulate it.
 inline constexpr std::uint32_t kEngineSystemsScene =
@@ -29,7 +30,7 @@ inline constexpr std::uint32_t kEngineSystemsScene =
 inline constexpr std::uint32_t kEngineSystemsDefault =
     kEngineSystemsScene | kEngineSystemDisplay | kEngineSystemScript | kEngineSystemNetwork |
     kEngineSystemUi;
-inline constexpr std::uint32_t kEngineSystemsAll = kEngineSystemsDefault | kEngineSystemHtml;
+inline constexpr std::uint32_t kEngineSystemsAll = kEngineSystemsDefault | kEngineSystemPresentation | kEngineSystemExtension;
 
 struct EngineOptions {
     std::uint32_t systems{kEngineSystemsDefault};
@@ -69,6 +70,11 @@ class EngineRuntime {
      * @brief 构造函数
      */
     EngineRuntime();
+
+    // The scene SDK links only the common runtime. The default constructor
+    // opts the application into display, network and plugin providers.
+    struct SceneOnly {};
+    explicit EngineRuntime(SceneOnly);
 
     /**
      * @brief 析构函数
@@ -125,8 +131,8 @@ class EngineRuntime {
     void step();
 
     /// Pump the native UI once. The UI stack has thread affinity: only the thread that
-    /// initialized this runtime may call it. On platforms using a host-driven HTML loop, this
-    /// also services HTML when native UI is absent, returning false to retain headless pacing.
+    /// initialized this runtime may call it. On platforms using a host-driven presentation loop, this
+    /// also services presentation when native UI is absent, returning false to retain headless pacing.
     /// A window close observed here is folded into the exit flag. `run()` pumps
     /// inside its own loop; a host that drives `step()` calls this from its UI thread once per
     /// frame. Returns true when a UI frame was pumped.
@@ -203,6 +209,14 @@ class EngineRuntime {
      */
     bool register_systems(std::uint32_t systems);
 
+    struct HostAssembly {
+        std::shared_ptr<Kernel::ISystem> (*create_display)();
+        bool (EngineRuntime::*register_optional)(std::uint32_t);
+        void (*set_registration_open)(bool);
+    };
+    bool register_host_systems(std::uint32_t systems);
+    const HostAssembly* host_ = nullptr;
+
     /**
      * @brief 主循环的单次迭代
      *
@@ -232,7 +246,7 @@ class EngineRuntime {
     std::atomic<bool> exit_requested_;  ///< 退出请求标志
     std::unique_ptr<ExitRequests> exit_requests_;  ///< 退出信号（惰性订阅）
     PresentationPump presentation_pump_;            ///< 可选 UI 模块的呈现钩子
-    std::shared_ptr<Kernel::ISystem> html_system_;    ///< Optional HTML provider, outside the scene DAG.
+    std::shared_ptr<Kernel::ISystem> presentation_system_;    ///< Optional presentation provider, outside the scene DAG.
 
     uint64_t frame_number_;  ///< 当前帧号
     float last_frame_time_;  ///< 上一帧时间（秒）
@@ -244,7 +258,7 @@ class EngineRuntime {
 [[nodiscard]] std::uint64_t tick_boundary_count() noexcept;
 
 /// Optics requires Geometry. Geometry and Acoustics each require Mechanics.
-/// Display, native windows and offscreen HTML can be enabled independently.
+/// Display, native windows and offscreen presentation can be enabled independently.
 [[nodiscard]] bool engine_systems_valid(std::uint32_t systems) noexcept;
 
 }  // namespace Corona

@@ -266,7 +266,7 @@ void apply_pending_camera_releases() {
         {"param", {{"defer_base_compile", true}}}}});
     project_desc.renderer_desc.sampler_desc.init(empty_ps);
     project_desc.renderer_desc.spectrum_desc.init(empty_ps);
-    // Corona-built scenes use the existing uniform, non-separated proposal.
+    // Default for pipelines without ReSTIR.
     project_desc.renderer_desc.light_sampler_desc.init(vision::ParameterSet{vision::DataWrap{
         {"type", "uniform"}, {"param", {{"env_separate", false}}}}});
     project_desc.renderer_desc.integrator_desc.init(empty_ps);
@@ -302,6 +302,11 @@ void bind_pipeline_scene_resource_early(
         mode == Corona::CameraVisionRenderMode::Npr ? "npr" : "pt";
     if (mode == Corona::CameraVisionRenderMode::ReSTIR ||
         mode == Corona::CameraVisionRenderMode::Npr) {
+        if (mode == Corona::CameraVisionRenderMode::ReSTIR) {
+            // GI draws just one light per vertex. Power sampling also excludes
+            // the zero-radiance sky placeholder when local lights are present.
+            project_desc.renderer_desc.light_sampler_desc.sub_type = "power";
+        }
         auto data = vision::DataWrap::object();
         Corona::Systems::Vision::configure_vision_scene_for_mode(data, mode);
         project_desc.renderer_desc.integrator_desc.init(
@@ -1555,8 +1560,8 @@ void OpticsSystem::drain_screenshot_commands() {
     for (auto& command : commands) {
         if (command.camera_handle == 0 || command.file_path.empty() ||
             !Corona::find_camera(command.camera_handle)) {
-            if (command.completion_promise) {
-                command.completion_promise->set_value(false);
+            if (command.reply) {
+                command.reply->complete(false);
             }
             continue;
         }
@@ -1570,13 +1575,13 @@ void OpticsSystem::drain_screenshot_commands() {
         };
         if (std::any_of(incoming_screenshots_.begin(), incoming_screenshots_.end(), conflicting_capture) ||
             std::any_of(pending_screenshots_.begin(), pending_screenshots_.end(), conflicting_capture)) {
-            if (command.completion_promise) command.completion_promise->set_value(false);
+            if (command.reply) command.reply->complete(false);
             continue;
         }
         incoming_screenshots_.push_back(
             {command.camera_handle,
              command.file_path,
-             command.completion_promise,
+             command.reply,
              expires_at, command.render_frames, command.warmup_frames, command.timings_path,
              command.required_transform_sequence});
     }
@@ -1623,8 +1628,8 @@ void OpticsSystem::fail_pending_screenshots(EntityId camera_handle) {
     }
 
     for (auto& req : matched) {
-        if (req.completion_promise) {
-            req.completion_promise->set_value(false);
+        if (req.reply) {
+            req.reply->complete(false);
         }
     }
 }
@@ -1651,8 +1656,8 @@ void OpticsSystem::fail_expired_pending_screenshots() {
     for (auto& req : expired) {
         CFW_LOG_WARNING("OpticsSystem: dropping expired screenshot request for camera {}: {}",
                         req.camera_handle, req.file_path);
-        if (req.completion_promise) {
-            req.completion_promise->set_value(false);
+        if (req.reply) {
+            req.reply->complete(false);
         }
     }
 }
@@ -1724,7 +1729,7 @@ void OpticsSystem::process_pending_screenshots(EntityId camera_handle,
     if (w == 0 || h == 0) {
         CFW_LOG_WARNING("OpticsSystem: Cannot take screenshot - zero render dimensions");
         for (auto& req : matched) {
-            if (req.completion_promise) req.completion_promise->set_value(false);
+            if (req.reply) req.reply->complete(false);
         }
         return;
     }
@@ -1766,7 +1771,7 @@ void OpticsSystem::process_pending_screenshots(EntityId camera_handle,
                 CFW_LOG_ERROR("OpticsSystem: Screenshot export failed: {}", error.what());
             }
         }
-        if (req.completion_promise) req.completion_promise->set_value(saved);
+        if (req.reply) req.reply->complete(saved);
     }
 }
 
@@ -2413,6 +2418,12 @@ void OpticsSystem::run_vision_frame(uint64_t frame_index,
                     }
                     pipeline->invalidate();
                 }
+                // Postprocessing, interpolation and capture still consume a linear buffer.
+                const auto& display = environment.vision_display_profile;
+                const bool accept_texture = image_view && runtime.mode == CameraVisionRenderMode::ReSTIR &&
+                    !upscale && !paired && !capture &&
+                    (!display || (!display->auto_exposure && display->bloom_intensity <= 0.f)) &&
+                    Vision::vision_lighting_mode(environment) != Vision::VisionLightingMode::Atmosphere;
                 const auto render_frames = capture ? capture->render_frames : 1u;
                 // BEGIN GI guide-reuse camera sequence parser
                 struct DiagnosticCaptureCameraPose {
@@ -2519,7 +2530,7 @@ void OpticsSystem::run_vision_frame(uint64_t frame_index,
                     pipeline->upload_data();
                     // The editor bridge applies its own display transform to linear HDR.
                     if (camera.window && !screenshot_pending && !std::getenv("VISION_EVAL_DEBUG_DIR")) {
-                        pipeline->display_linear(1.0 / 60.0);
+                        pipeline->display_linear(1.0 / 60.0, accept_texture);
                     } else {
                         pipeline->display(1.0 / 60.0);
                     }
@@ -2613,7 +2624,6 @@ void OpticsSystem::run_vision_frame(uint64_t frame_index,
                 }
 
                 const auto target_end = profile_now();
-                const auto& display = environment.vision_display_profile;
                 if (!bridge->render_display(*pipeline, target.final_output, environment.exposure,
                                             display ? &*display : nullptr)) return;
                 const auto display_end = profile_now();

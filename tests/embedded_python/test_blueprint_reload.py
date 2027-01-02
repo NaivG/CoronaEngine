@@ -1,11 +1,7 @@
 """Blueprint hot reload: replace changed modules without replaying the whole game."""
-import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "embedded_python"))
-
-import blueprint_runtime  # noqa: E402
+from blueprint import runtime as blueprint_runtime  # noqa: E402
 
 
 class FakeContext:

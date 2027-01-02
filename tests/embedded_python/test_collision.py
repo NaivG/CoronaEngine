@@ -1,12 +1,6 @@
-import sys
-from pathlib import Path
-
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "embedded_python"))
-
-import collision  # noqa: E402
+from game import collision  # noqa: E402
 
 
 BOX = {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}

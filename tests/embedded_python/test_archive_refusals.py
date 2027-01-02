@@ -6,19 +6,15 @@ parses message text. A malformed archive is an outcome with diagnostics, not a r
 becomes a diagnostic instead of an exception.
 """
 from pathlib import Path
-import sys
 
 import pytest
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "embedded_python"))
 
 from archive.assets import asset_operation  # noqa: E402
 from archive.errors import ArchiveParseError  # noqa: E402
 from archive.parser import parse_archive  # noqa: E402
 from archive.project import create_project, project_info, update_metadata  # noqa: E402
 from archive.writer import save_scene  # noqa: E402
-from errors import BridgeError  # noqa: E402
+from shared.errors import BridgeError  # noqa: E402
 
 
 @pytest.fixture
